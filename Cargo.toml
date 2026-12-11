@@ -17,6 +17,16 @@ serde_json = "1.0.151"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 comfy-table = "8.0.0"
 zstd = "0.14.0"
+argon2 = "0.5"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+quick-xml = "0.42"
+ureq = "3.4"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # The profile that 'dist' will build with
 [profile.dist]

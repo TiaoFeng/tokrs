@@ -1,0 +1,445 @@
+//! WebDAV 多裝置同步
+//!
+//! 設計要點:
+//!
+//! - 伺服器只保管密文, 合併永遠在客戶端做;
+//! - 每台裝置只寫自己的目錄, 沒有共享可變檔案, 天生無寫入衝突;
+//! - 用量是事實集合, 合併是冪等的聯集, 重傳與亂序都安全;
+//! - 日檔案只增不減: 本機日誌被清理後, 遠端歷史不會跟著消失。
+//!
+//! 同步的是原始用量紀錄(app、模型、時間、token 計數、自報成本), 不含
+//! session id、路徑或提示詞; 價格在本機用 `pricing.json` 即時計算。
+
+pub mod config;
+pub mod crypto;
+pub mod merge;
+pub mod remote;
+pub mod state;
+pub mod webdav;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::PathBuf;
+
+use chrono::NaiveDate;
+
+use crate::apps;
+use crate::error::{AppError, io_err, webdav_err};
+use crate::model::{AppKind, UsageEntry};
+use merge::SyncRecord;
+use remote::DeviceMeta;
+use state::SyncState;
+
+/// 一次同步的結果
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncOutcome {
+    /// 重新下載的遠端檔案數
+    pub pulled: usize,
+    /// 上傳的日檔案數
+    pub pushed: usize,
+    /// 遠端看到的裝置數
+    pub devices: usize,
+}
+
+/// 執行一次同步: 先拉後推
+pub fn run(insecure: bool) -> Result<SyncOutcome, AppError> {
+    let config = config::SyncConfig::load()?;
+    let url = config::normalize_url(&config.url, insecure)?;
+    let password = config::webdav_password()?;
+    let passphrase = config::passphrase()?;
+    let _lock = SyncLock::acquire()?;
+
+    let mut state = SyncState::load()?;
+    let cache = state::Cache::open()?;
+    state.ensure_device_id()?;
+    let salt = state.ensure_salt()?;
+    let dav = webdav::WebDav::new(&url, &config.account, &password);
+    let mut remote = remote::Remote::new(dav, passphrase, salt);
+    let local = apps::collect(&AppKind::ALL, None)?;
+    let device_name = config
+        .device_name
+        .clone()
+        .unwrap_or_else(default_device_name);
+    let now = state::now_epoch();
+    let outcome = sync_with(&mut remote, &mut state, &cache, local, &device_name, now)?;
+    state.last_sync = Some(now);
+    state.save()?;
+    Ok(outcome)
+}
+
+/// 同步核心: 拉取遠端 → 合併本機 → 推送差異
+///
+/// 遠端與快取都可注入, 端到端測試因此不需要網路或真實憑證。
+fn sync_with(
+    remote: &mut remote::Remote,
+    state: &mut SyncState,
+    cache: &state::Cache,
+    local: Vec<UsageEntry>,
+    device_name: &str,
+    now: i64,
+) -> Result<SyncOutcome, AppError> {
+    let device = state.ensure_device_id()?;
+    remote.ensure_root()?;
+    let devices = remote.list()?;
+    // 先確認口令能解開遠端資料, 再進行任何寫入
+    verify_passphrase(remote, &devices)?;
+
+    // ---- pull ----
+    let mut pulled = 0;
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    for dev in &devices {
+        for (day, meta) in &dev.days {
+            let key = state::day_key(&dev.device, *day);
+            live.insert(key.clone());
+            if !remote::remote_changed(state.remote.get(&key), meta) {
+                continue;
+            }
+            match remote.read_day(&dev.device, *day, meta) {
+                Ok(records) => {
+                    let records = sanitize(records, now, &key);
+                    cache.write_day(&dev.device, *day, &records)?;
+                    state.remote.insert(key, remote::state_record(meta));
+                    pulled += 1;
+                }
+                Err(err) => eprintln!(">_: failed to pull '{key}': {err}"),
+            }
+        }
+        if let Some(meta) = &dev.meta {
+            let key = state::meta_key(&dev.device);
+            live.insert(key.clone());
+            if remote::remote_changed(state.remote.get(&key), meta) {
+                match remote.read_device_meta(&dev.device) {
+                    Ok(Some(device_meta)) => {
+                        state.devices.insert(dev.device.clone(), device_meta.name);
+                        state.remote.insert(key, remote::state_record(meta));
+                    }
+                    Ok(None) => {}
+                    Err(err) => eprintln!(">_: failed to read '{key}': {err}"),
+                }
+            }
+        }
+    }
+    // 遠端已刪除的檔案不留在本機快取, 否則會復活已刪除的資料
+    state.remote.retain(|key, _| live.contains(key));
+    cache.prune(&live)?;
+
+    // ---- push ----
+    // 只有遠端 meta 仍存在時才沿用已記住的顯示名; 遠端被刪除時要重新建立。
+    let own_meta_exists = devices
+        .iter()
+        .any(|dev| dev.device == device && dev.meta.is_some());
+    let remote_own_name = if own_meta_exists {
+        state.devices.get(&device).cloned()
+    } else {
+        None
+    };
+    let mut pushed = 0;
+
+    let mut by_day: BTreeMap<NaiveDate, Vec<SyncRecord>> = BTreeMap::new();
+    for entry in &local {
+        let record = SyncRecord::from_entry(entry);
+        if record.validate(now).is_err() {
+            continue;
+        }
+        if let Some(day) = utc_day(record.ts) {
+            by_day.entry(day).or_default().push(record);
+        }
+    }
+
+    for (day, records) in by_day {
+        let key = state::day_key(&device, day);
+        let Some(existing) = existing_day(cache, remote, state, &devices, &device, day, &key)?
+        else {
+            // 遠端有檔案但拉不下來: 寧可跳過, 也不能用本機內容覆蓋歷史
+            eprintln!(">_: skipped '{key}' because the remote copy could not be read");
+            continue;
+        };
+        let merged = merge::union_by_key(&existing, &records);
+        if merged == existing {
+            continue;
+        }
+        remote.ensure_device_dir(&device)?;
+        let exists = state.remote.contains_key(&key)
+            || devices
+                .iter()
+                .any(|dev| dev.device == device && dev.days.contains_key(&day));
+        let precondition = remote::precondition_for(state.remote.get(&key), exists);
+        match remote.write_day(&device, day, &merged, precondition) {
+            Ok(Some(meta)) => {
+                cache.write_day(&device, day, &merged)?;
+                state.remote.insert(key, remote::state_record(&meta));
+                pushed += 1;
+            }
+            Ok(None) => eprintln!(">_: '{key}' changed concurrently; skipped"),
+            Err(err) => eprintln!(">_: failed to push '{key}': {err}"),
+        }
+    }
+
+    // 本機裝置中介資料(顯示名有變或首次同步時上傳)
+    if remote_own_name.as_deref() != Some(device_name) {
+        remote.ensure_device_dir(&device)?;
+        let meta_key = state::meta_key(&device);
+        let created_at = match remote.read_device_meta(&device) {
+            Ok(Some(meta)) => meta.created_at,
+            _ => now,
+        };
+        let meta = DeviceMeta {
+            v: 1,
+            name: device_name.to_string(),
+            created_at,
+        };
+        let exists = state.remote.contains_key(&meta_key)
+            || devices
+                .iter()
+                .any(|dev| dev.device == device && dev.meta.is_some());
+        let precondition = remote::precondition_for(state.remote.get(&meta_key), exists);
+        match remote.write_device_meta(&device, &meta, precondition) {
+            Ok(Some(meta)) => {
+                state.remote.insert(meta_key, remote::state_record(&meta));
+            }
+            Ok(None) => eprintln!(">_: device metadata changed concurrently; skipped"),
+            Err(err) => eprintln!(">_: failed to write device metadata: {err}"),
+        }
+    }
+    state.devices.insert(device, device_name.to_string());
+
+    Ok(SyncOutcome {
+        pulled,
+        pushed,
+        devices: devices.len(),
+    })
+}
+
+/// 口令驗證: 遠端有任何檔案時, 至少要成功解開一個
+///
+/// 少了這道守衛, 錯誤口令會讓所有檔案因「版本沒變」而被跳過, 接著用
+/// 錯口令新建 `device.enc` 與日檔案, 同一裝置的資料從此分裂成兩套。
+/// 最多嘗試三個檔案, 避免全部損壞時一次下載整個 vault。
+fn verify_passphrase(
+    remote: &mut remote::Remote,
+    devices: &[remote::DeviceFiles],
+) -> Result<(), AppError> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut attempts = 0;
+    let mut last_error = None;
+    for dev in devices {
+        for (day, meta) in &dev.days {
+            if attempts >= MAX_ATTEMPTS {
+                break;
+            }
+            attempts += 1;
+            match remote.read_day(&dev.device, *day, meta) {
+                Ok(_) => return Ok(()),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        if attempts >= MAX_ATTEMPTS {
+            break;
+        }
+        if dev.meta.is_some() {
+            attempts += 1;
+            match remote.read_device_meta(&dev.device) {
+                Ok(_) => return Ok(()),
+                Err(err) => last_error = Some(err),
+            }
+        }
+    }
+    match last_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// 取得本機某日已同步的遠端內容(必要時補拉)
+///
+/// 回傳 `None` 代表遠端有這個檔案但讀不到: 呼叫端必須跳過, 不可視為空集合,
+/// 否則會用本機內容重寫並抹掉其他歷史。
+fn existing_day(
+    cache: &state::Cache,
+    remote: &mut remote::Remote,
+    state: &mut SyncState,
+    devices: &[remote::DeviceFiles],
+    device: &str,
+    day: NaiveDate,
+    key: &str,
+) -> Result<Option<Vec<SyncRecord>>, AppError> {
+    match cache.read_day(device, day) {
+        Ok(Some(records)) => return Ok(Some(records)),
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!(">_: discarding corrupted cache for '{key}': {err}");
+            let path = cache.day_path(device, day);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let remote_meta = devices
+        .iter()
+        .find(|dev| dev.device == device)
+        .and_then(|dev| dev.days.get(&day));
+    match remote_meta {
+        Some(meta) => match remote.read_day(device, day, meta) {
+            Ok(records) => {
+                cache.write_day(device, day, &records)?;
+                state
+                    .remote
+                    .insert(key.to_string(), remote::state_record(meta));
+                Ok(Some(records))
+            }
+            Err(err) => {
+                eprintln!(">_: failed to pull '{key}': {err}");
+                Ok(None)
+            }
+        },
+        None => Ok(Some(Vec::new())),
+    }
+}
+
+/// 過濾非法紀錄(單筆壞資料不影響整個檔案)
+fn sanitize(records: Vec<SyncRecord>, now: i64, origin: &str) -> Vec<SyncRecord> {
+    records
+        .into_iter()
+        .filter(|record| match record.validate(now) {
+            Ok(()) => true,
+            Err(reason) => {
+                eprintln!(">_: skipping invalid record in '{origin}': {reason}");
+                false
+            }
+        })
+        .collect()
+}
+
+/// 時間戳所屬的 UTC 日(遠端檔案切分維度)
+fn utc_day(ts: i64) -> Option<NaiveDate> {
+    chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.date_naive())
+}
+
+/// 預設裝置顯示名
+fn default_device_name() -> String {
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(name) = std::env::var(var)
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_string();
+        }
+    }
+    "tokrs".to_string()
+}
+
+/// 遠端紀錄與裝置顯示名
+pub type RemoteSnapshot = (Vec<(String, SyncRecord)>, BTreeMap<String, String>);
+
+/// 讀取快取中的遠端紀錄(供 `--merged`)
+pub fn merged_data() -> Result<RemoteSnapshot, AppError> {
+    let state = SyncState::load()?;
+    let records = state::Cache::open()?.read_all()?;
+    Ok((records, state.devices))
+}
+
+/// `tokrs sync status`
+pub fn status() -> Result<(), AppError> {
+    let state = SyncState::load()?;
+    let device = if state.device_id.is_empty() {
+        "-".to_string()
+    } else {
+        format!("{} ({})", short_id(&state.device_id), state.device_id)
+    };
+    println!("device id:  {device}");
+    match state.last_sync {
+        Some(ts) => match chrono::DateTime::from_timestamp(ts, 0) {
+            Some(dt) => println!("last sync:  {}", dt.format("%Y-%m-%d %H:%M:%S UTC")),
+            None => println!("last sync:  {ts}"),
+        },
+        None => println!("last sync:  never"),
+    }
+    let cached = state::Cache::open()?.list_devices()?;
+    println!("cached devices: {}", cached.len());
+    for device in cached {
+        println!("  {}  {}", short_id(&device), device_label(&state, &device));
+    }
+    Ok(())
+}
+
+/// `tokrs sync devices`
+pub fn list_devices() -> Result<(), AppError> {
+    let state = SyncState::load()?;
+    let mut ids: BTreeSet<String> = state.devices.keys().cloned().collect();
+    ids.extend(state::Cache::open()?.list_devices()?);
+    if ids.is_empty() {
+        println!("no devices synced yet");
+        return Ok(());
+    }
+    for id in ids {
+        println!("{}  {}", short_id(&id), device_label(&state, &id));
+    }
+    Ok(())
+}
+
+/// `tokrs sync rename <name>`
+pub fn rename(name: &str) -> Result<(), AppError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(webdav_err(
+            "rename device",
+            "device",
+            "name must not be empty",
+        ));
+    }
+    let mut config = config::SyncConfig::load()?;
+    config.device_name = Some(name.to_string());
+    config.save()?;
+    println!("device name will be updated on the next 'tokrs sync'");
+    Ok(())
+}
+
+/// 裝置顯示名(未知名稱時用短 id)
+fn device_label(state: &SyncState, device: &str) -> String {
+    state
+        .devices
+        .get(device)
+        .cloned()
+        .unwrap_or_else(|| short_id(device))
+}
+
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// 同步互斥鎖
+///
+/// 以「獨佔建立」實現; 行程異常結束時留下鎖檔, 錯誤訊息會提示手動移除。
+struct SyncLock {
+    path: PathBuf,
+}
+
+impl SyncLock {
+    fn acquire() -> Result<Self, AppError> {
+        let path = state::lock_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| io_err("create state dir", parent, err))?;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                Ok(Self { path })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(webdav_err(
+                "lock",
+                path.display().to_string(),
+                "another tokrs sync is running; remove the lock file if it is stale",
+            )),
+            Err(err) => Err(io_err("create lock file", &path, err)),
+        }
+    }
+}
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+

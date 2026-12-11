@@ -6,9 +6,11 @@
 //! - 按照起始日期统计
 //! - 按照结束日期统计
 //! - 输出json文件
+//! - 合并其他裝置同步來的用量(--merged)
+//! - 透过 WebDAV 同步(sync 子命令)
 //!
 use chrono::NaiveDate;
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::collections::BTreeSet;
 
 use crate::{
@@ -16,7 +18,7 @@ use crate::{
     error::AppError,
     io::{cli_print, load},
     model::{AppKind, TokenTotals, UsageEntry},
-    tokens,
+    sync, tokens,
 };
 
 /// 分类方法枚举
@@ -68,6 +70,44 @@ pub struct Cli {
         help = "Scan threads per app (default: min(CPU cores, 16, file count); 0 = default; >16 clamped to 16 with a warning; invalid values are rejected by the CLI parser)"
     )]
     threads: Option<usize>,
+    #[arg(
+        long,
+        help = "Include usage cached from other devices (run 'tokrs sync' first)"
+    )]
+    merged: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// 子命令
+#[derive(Subcommand)]
+enum Command {
+    /// Synchronize token usage between devices through a WebDAV server
+    Sync(SyncArgs),
+}
+
+/// `tokrs sync` 的参数
+#[derive(Args)]
+struct SyncArgs {
+    /// Allow plain HTTP for a non-local server (credentials would be exposed)
+    #[arg(long)]
+    insecure: bool,
+    #[command(subcommand)]
+    action: Option<SyncAction>,
+}
+
+/// `tokrs sync` 的子命令
+#[derive(Subcommand)]
+enum SyncAction {
+    /// Show sync state and cached devices
+    Status,
+    /// List known devices
+    Devices,
+    /// Rename this device (applied on the next sync)
+    Rename {
+        /// New display name
+        name: String,
+    },
 }
 
 /// 解析 --threads
@@ -96,6 +136,10 @@ pub fn run(cli: Cli) -> Result<(), AppError> {
     if cli.price {
         return apps::prince::edit_pricing();
     }
+    if let Some(Command::Sync(args)) = &cli.command {
+        return run_sync(args);
+    }
+
     let app_kinds: Vec<AppKind> = if cli.app.is_empty() {
         AppKind::ALL.to_vec()
     } else {
@@ -106,19 +150,41 @@ pub fn run(cli: Cli) -> Result<(), AppError> {
             .into_iter()
             .collect()
     };
+    let local = apps::collect(&app_kinds, resolve_threads(cli.threads))?;
 
-    let mut entries = apps::collect(&app_kinds, resolve_threads(cli.threads))?;
-    // 价目表: 损坏直接报错不写入; 未覆盖模型自动追加 null 模板(用全量模型, 先于日期过滤)
-    let pricing_path = apps::prince::pricing_path()?;
-    let mut table = apps::prince::load_pricing(&pricing_path)?;
-    let added = apps::prince::sync_models(&mut table, &pricing_path, &entries)?;
-    if added > 0 {
-        eprintln!(
-            ">_: added {added} model(s) to {} (prices null until filled in)",
-            pricing_path.display()
-        );
+    if cli.merged {
+        let (remote, names) = sync::merged_data()?;
+        let merged = sync::merge::merge_with_local(local, remote, &names);
+        // --app 也要过滤远端快取, 与本机路径一致
+        let merged: Vec<_> = merged
+            .into_iter()
+            .filter(|item| app_kinds.contains(&item.entry.app))
+            .collect();
+        let mut merged = filter_merged(merged, cli.since, cli.until);
+        // 定价管线与纯本机路径完全一致; 条目顺序不变, 定价后按序放回
+        let mut entries: Vec<UsageEntry> = merged.iter().map(|item| item.entry.clone()).collect();
+        price_entries(&mut entries)?;
+        for (item, priced) in merged.iter_mut().zip(entries) {
+            item.entry = priced;
+        }
+        let entries: Vec<UsageEntry> = merged.iter().map(|item| item.entry.clone()).collect();
+        let total = tokens::grand_total(&entries);
+        let today = tokens::today_total(&entries);
+        let rows = build_rows(&entries, cli.by);
+        let devices = sync::merge::device_totals(&merged);
+        if cli.json {
+            cli_print::print_json_with_devices(&rows, &total, &today, &devices);
+        } else {
+            let style = number_style(cli.raw);
+            cli_print::print_report(&rows, &total, &today, style);
+            cli_print::print_device_summary(&devices, style);
+        }
+        return Ok(());
     }
-    apps::prince::resolve(&mut entries, &table);
+
+    let mut entries = local;
+    // 价目表: 损坏直接报错不写入; 未覆盖模型自动追加 null 模板(用全量模型, 先于日期过滤)
+    price_entries(&mut entries)?;
     let entries = tokens::filter_by_range(entries, cli.since, cli.until);
     let total = tokens::grand_total(&entries);
     let today = tokens::today_total(&entries);
@@ -127,14 +193,64 @@ pub fn run(cli: Cli) -> Result<(), AppError> {
     if cli.json {
         cli_print::print_json(&rows, &total, &today);
     } else {
-        let style = if cli.raw {
-            cli_print::NumberStyle::Raw
-        } else {
-            cli_print::NumberStyle::Folded
-        };
-        cli_print::print_report(&rows, &total, &today, style);
+        cli_print::print_report(&rows, &total, &today, number_style(cli.raw));
     }
     Ok(())
+}
+
+/// 执行 `tokrs sync ...`
+fn run_sync(args: &SyncArgs) -> Result<(), AppError> {
+    match &args.action {
+        None => {
+            let outcome = sync::run(args.insecure)?;
+            println!(
+                "synced: {} device(s) seen, {} file(s) pulled, {} day(s) pushed",
+                outcome.devices, outcome.pulled, outcome.pushed
+            );
+            Ok(())
+        }
+        Some(SyncAction::Status) => sync::status(),
+        Some(SyncAction::Devices) => sync::list_devices(),
+        Some(SyncAction::Rename { name }) => sync::rename(name),
+    }
+}
+
+/// 读取价目表、补齐模型模板并逐条定价
+fn price_entries(entries: &mut [UsageEntry]) -> Result<(), AppError> {
+    let pricing_path = apps::prince::pricing_path()?;
+    let mut table = apps::prince::load_pricing(&pricing_path)?;
+    let added = apps::prince::sync_models(&mut table, &pricing_path, entries)?;
+    if added > 0 {
+        eprintln!(
+            ">_: added {added} model(s) to {} (prices null until filled in)",
+            pricing_path.display()
+        );
+    }
+    apps::prince::resolve(entries, &table);
+    Ok(())
+}
+
+fn number_style(raw: bool) -> cli_print::NumberStyle {
+    if raw {
+        cli_print::NumberStyle::Raw
+    } else {
+        cli_print::NumberStyle::Folded
+    }
+}
+
+/// 合并视图的日期过滤(与 tokens::filter_by_range 语义一致, 但保留装置标签)
+fn filter_merged(
+    merged: Vec<sync::merge::MergedEntry>,
+    since: Option<NaiveDate>,
+    until: Option<NaiveDate>,
+) -> Vec<sync::merge::MergedEntry> {
+    merged
+        .into_iter()
+        .filter(|item| {
+            let day = tokens::local_date(item.entry.created_at);
+            since.is_none_or(|start| day >= start) && until.is_none_or(|end| day <= end)
+        })
+        .collect()
 }
 
 /// 按分组维度聚合出报表行(纯函数, 便于单测覆盖分组分发)

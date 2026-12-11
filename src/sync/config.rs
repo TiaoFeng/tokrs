@@ -1,0 +1,247 @@
+//! 同步設定、路徑與秘密來源
+//!
+//! 非秘密設定存於 `$XDG_CONFIG_HOME/tokrs/sync.json`(0600):
+//! WebDAV 位址、帳號與裝置顯示名。WebDAV 應用密碼與加密口令**永不落盤**,
+//! 只從環境變數或 TTY 提示讀取:
+//!
+//! - `TOKRS_WEBDAV_PASSWORD`
+//! - `TOKRS_SYNC_PASSPHRASE`
+//!
+//! 非互動環境(排程、管線)必須以環境變數提供, 缺少時直接報錯。
+
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::{AppError, io_err, webdav_err};
+use crate::io::load;
+
+/// WebDAV 應用密碼的環境變數
+pub const WEBDAV_PASSWORD_ENV: &str = "TOKRS_WEBDAV_PASSWORD";
+/// 同步加密口令的環境變數
+pub const SYNC_PASSPHRASE_ENV: &str = "TOKRS_SYNC_PASSPHRASE";
+
+/// 同步設定(不含任何秘密)
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SyncConfig {
+    #[serde(default)]
+    pub version: u32,
+    /// WebDAV 根位址
+    pub url: String,
+    /// WebDAV 帳號
+    pub account: String,
+    /// 本機裝置顯示名(僅存在於加密的 device.enc)
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+impl std::fmt::Debug for SyncConfig {
+    /// 遮罩帳號, 避免 `{:?}` 洩漏個人資訊
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncConfig")
+            .field("version", &self.version)
+            .field("url", &self.url)
+            .field("account", &"<redacted>")
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+impl SyncConfig {
+    /// 讀取設定; 檔案不存在或格式錯誤時回報含路徑的錯誤
+    pub fn load() -> Result<Self, AppError> {
+        let path = config_path()?;
+        let bytes = std::fs::read(&path).map_err(|err| io_err("read sync config", &path, err))?;
+        let config: SyncConfig =
+            serde_json::from_slice(&bytes).map_err(|err| crate::error::json_err(&path, err))?;
+        Ok(config)
+    }
+
+    /// 原子寫入設定(0600)
+    pub fn save(&self) -> Result<(), AppError> {
+        let path = config_path()?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
+            webdav_err(
+                "serialize sync config",
+                path.display().to_string(),
+                err.to_string(),
+            )
+        })?;
+        super::state::write_private_atomic(&path, &bytes)
+    }
+}
+
+/// 設定檔路徑
+pub fn config_path() -> Result<PathBuf, AppError> {
+    Ok(xdg_dir("XDG_CONFIG_HOME", ".config")?
+        .join("tokrs")
+        .join("sync.json"))
+}
+
+/// 狀態目錄(device id、ETag 索引)
+pub fn state_dir() -> Result<PathBuf, AppError> {
+    Ok(xdg_dir("XDG_STATE_HOME", ".local/state")?
+        .join("tokrs")
+        .join("sync"))
+}
+
+/// 解密快取目錄
+pub fn cache_dir() -> Result<PathBuf, AppError> {
+    Ok(xdg_dir("XDG_CACHE_HOME", ".cache")?
+        .join("tokrs")
+        .join("sync"))
+}
+
+/// XDG 目錄解析: 環境變數非空時優先, 否則 `~/<fallback>`
+fn xdg_dir(var: &str, fallback: &str) -> Result<PathBuf, AppError> {
+    let root = match std::env::var_os(var) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => load::home_dir()?.join(fallback),
+    };
+    Ok(root)
+}
+
+/// 正規化並驗證 WebDAV 位址
+///
+/// 規則: 必須是 http(s), 補上結尾 `/`; 非 TLS 僅允許 localhost 或明示
+/// `--insecure`, 避免憑證與密文在明文連線上傳輸。
+pub fn normalize_url(raw: &str, insecure: bool) -> Result<String, AppError> {
+    let mut url = raw.trim().to_string();
+    if url.is_empty() {
+        return Err(webdav_err(
+            "validate sync.url",
+            "sync.json",
+            "WebDAV URL is empty",
+        ));
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Err(webdav_err(
+            "validate sync.url",
+            &url,
+            "URL must start with https:// or http://",
+        ));
+    }
+    if !url.ends_with('/') {
+        url.push('/');
+    }
+    if lower.starts_with("http://") && !insecure && !is_local_host(&lower) {
+        return Err(webdav_err(
+            "validate sync.url",
+            &url,
+            "plain HTTP would expose credentials; use HTTPS or pass --insecure",
+        ));
+    }
+    Ok(url)
+}
+
+/// 是否指向本機(僅此情況允許非 TLS)
+fn is_local_host(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// 讀取 WebDAV 應用密碼
+pub fn webdav_password() -> Result<Zeroizing<String>, AppError> {
+    secret(WEBDAV_PASSWORD_ENV, "WebDAV app password: ")
+}
+
+/// 讀取同步加密口令
+pub fn passphrase() -> Result<Zeroizing<String>, AppError> {
+    secret(SYNC_PASSPHRASE_ENV, "Sync passphrase: ")
+}
+
+/// 環境變數優先; 否則在 TTY 上提示輸入
+fn secret(var: &str, prompt: &str) -> Result<Zeroizing<String>, AppError> {
+    if let Some(value) = std::env::var_os(var) {
+        let value = value.to_string_lossy().to_string();
+        if !value.is_empty() {
+            return Ok(Zeroizing::new(value));
+        }
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(webdav_err(
+            "read secret",
+            format!("${var}"),
+            "not set and stdin is not a terminal",
+        ));
+    }
+    let value = read_secret(prompt)?;
+    if value.is_empty() {
+        return Err(webdav_err("read secret", format!("${var}"), "empty secret"));
+    }
+    Ok(Zeroizing::new(value))
+}
+
+/// 從 TTY 讀取一行; Unix 上關閉回顯, 其他平台明確警告
+fn read_secret(prompt: &str) -> Result<String, AppError> {
+    use std::io::{BufRead, Write};
+    print!("{prompt}");
+    std::io::stdout()
+        .flush()
+        .map_err(|err| io_err("write prompt", Path::new("<stdout>"), err))?;
+    let mut line = String::new();
+    #[cfg(unix)]
+    {
+        let guard = EchoGuard::disable();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| io_err("read secret", Path::new("<stdin>"), err))?;
+        drop(guard);
+        println!();
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!("warning: cannot disable terminal echo on this platform; input will be visible");
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| io_err("read secret", Path::new("<stdin>"), err))?;
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// 關閉終端回顯的守衛; 離開作用域(含錯誤路徑)時一定恢復
+#[cfg(unix)]
+struct EchoGuard {
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl EchoGuard {
+    fn disable() -> Option<Self> {
+        let fd = libc::STDIN_FILENO;
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut term) != 0 {
+                return None;
+            }
+            let original = term;
+            term.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &term) != 0 {
+                return None;
+            }
+            Some(Self { original })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/config_test.rs"]
+mod tests;
