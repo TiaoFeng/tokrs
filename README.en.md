@@ -22,6 +22,7 @@ A local token usage statistics CLI written in Rust. It reads log and database fi
 - Supports multithreading: use `--threads N` to specify the number of parallel threads per app (default = min(number of CPU cores, 16, number of files); `--threads 1` runs in series)
 - Token numbers in the table are folded to K/M/B/T by default (two decimal places); `--raw` restores thousands separators. `--json` always outputs raw integers
 - Supports `--json` format output
+- Optional WebDAV multi-device sync: the server only stores ciphertext, and `--merged` shows local and merged totals together
 
 ## Installation
 
@@ -106,7 +107,7 @@ $ tokrs --json
 tokrs has only one entry point; parameters are used to control the scope of the statistics and the output:
 
 ```
-tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--price] [--threads <N>]
+tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--price] [--threads <N>] [--merged] [sync ...]
 ```
 
 | Parameter | Description |
@@ -119,6 +120,8 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `--raw` | Show token numbers in the table with thousands separators instead of K/M/B/T folding; the Requests column is unaffected |
 | `--price` | Open `pricing.json` in `$VISUAL`/`$EDITOR` (split on whitespace, quotes unsupported; falls back to nano/vim/vi on Unix and Notepad on Windows) and validate it on exit; no statistics are computed and other options are ignored |
 | `--threads <N>` | Parallel scan threads per app; default = min(CPU cores, 16, file count), 0 = default, 1 = serial; values above 16 are clamped to 16 with a warning; invalid values are rejected with an error |
+| `--merged` | Include usage cached from other devices (run `tokrs sync` first) and append a per-device summary to the report |
+| `sync` | WebDAV sync subcommand: `tokrs sync` (pull then push), `sync status`, `sync devices`, `sync rename <name>` |
 
 Example:
 
@@ -222,6 +225,51 @@ Field Descriptions:
 
 Model Name Lookup Rules: **Exact matches take precedence, followed by the longest prefix matches** (prefix boundaries must consist of non-alphanumeric characters). For example, the key `gpt-5` matches `gpt-5-codex` and `gpt-5.1-2026`, but does not falsely match `gpt-51x`.
 
+## Multi-device Sync (WebDAV)
+
+tokrs can sync per-device usage records to a WebDAV directory. `--merged` reports show local and other-device subtotals together. The server only stores ciphertext; merging happens on the client.
+
+### Setup
+
+1. Create `~/.config/tokrs/sync.json` (mode 0600):
+
+```json
+{
+  "version": 1,
+  "url": "https://dav.example.com/dav/",
+  "account": "you@example.com",
+  "device_name": "laptop"
+}
+```
+
+2. Provide the secrets through environment variables (required in non-interactive environments):
+
+```bash
+export TOKRS_WEBDAV_PASSWORD='WebDAV app password'
+export TOKRS_SYNC_PASSPHRASE='sync encryption passphrase'
+```
+
+Both can also be prompted for on a TTY; they are **never written to disk**.
+
+### Usage
+
+```bash
+tokrs sync              # pull from the server, then push local changes
+tokrs sync status       # last sync time, cached devices
+tokrs sync devices      # list known devices
+tokrs sync rename <n>   # rename this device (applied on the next sync)
+tokrs --merged          # local + cached usage from other devices
+```
+
+### Privacy and security
+
+- Every remote file is ChaCha20-Poly1305 ciphertext; the key is derived from the passphrase with Argon2id, so the server cannot read anything.
+- Only app, model, timestamp and token counters are synced. No prompts, paths or session ids (the dedup key is an irreversible digest).
+- Each device writes only its own directory, so there is no shared mutable file and no sync conflict.
+- Day files are append-only: cleaning up local logs never erases remote history.
+- Decrypted remote records are cached under `~/.cache/tokrs/sync/` so `--merged` does not need the passphrase every time; like the original local logs, that cache is plaintext.
+- A wrong passphrase aborts before any write, so it cannot create a split device namespace.
+
 ## Supported Data Sources
 
 | App | Data Location | Description |
@@ -275,6 +323,14 @@ src/
 │   ├── load.rs       # JSON/JSONL decoding, timestamp normalization (epoch seconds)
 │   ├── cli_print.rs  # Terminal tables and JSON output
 │   └── progress.rs   # Draw a progress bar showing the scanning and reading progress
+├── sync/
+│   ├── mod.rs        # Sync orchestration: pull → merge → push
+│   ├── config.rs     # sync.json, XDG paths, secret sources (env / TTY)
+│   ├── crypto.rs     # Encrypted envelope (Argon2id + ChaCha20-Poly1305)
+│   ├── webdav.rs     # Minimal WebDAV client (PROPFIND/GET/PUT/MKCOL)
+│   ├── remote.rs     # Remote layout and read/write
+│   ├── state.rs      # Device id, ETag index, decrypted cache
+│   └── merge.rs      # Cross-device dedup and merging
 └── tests/            # Unit tests
 ```
 
