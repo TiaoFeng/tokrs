@@ -21,7 +21,7 @@ const HEADERS: [&str; 8] = [
 /// Token 数字显示风格(仅影响表格; JSON 永远输出原始整数)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumberStyle {
-    /// 折叠为 K/M/B/T, 如 10.00 M
+    /// 折叠为 K/M/B/T, 如 10.00M
     Folded,
     /// 原始千分位, 如 10,000,000
     Raw,
@@ -141,7 +141,7 @@ fn bold_row(key: &str, totals: &TokenTotals, style: NumberStyle) -> Vec<Cell> {
 /// 折叠 token 数字为 K/M/B/T, 固定两位小数
 ///
 /// 小于 1000 原样输出; 四舍五入后达到 1000.00 且有更大单位时升一级,
-/// 避免出现 "1000.00 K"; 全程整数运算(u128 防溢出), 避免浮点误差.
+/// 避免出现 "1000.00K"; 全程整数运算(u128 防溢出), 避免浮点误差.
 fn fold_tokens(n: u64) -> String {
     const UNITS: [(&str, u64); 4] = [
         ("K", 1_000),
@@ -162,7 +162,7 @@ fn fold_tokens(n: u64) -> String {
             continue;
         }
         return format!(
-            "{}.{:02} {}",
+            "{}.{:02}{}",
             hundredths / 100,
             hundredths % 100,
             UNITS[idx].0

@@ -13,16 +13,16 @@ fn test_fold_tokens() {
     // 小于 1000 原样
     assert_eq!(fold_tokens(0), "0");
     assert_eq!(fold_tokens(999), "999");
-    // 固定两位小数
-    assert_eq!(fold_tokens(1_000), "1.00 K");
-    assert_eq!(fold_tokens(1_500), "1.50 K");
-    // 百分位四舍五入: 999.994 K 保留, 999.995 K 进位到 1.00 M
-    assert_eq!(fold_tokens(999_994), "999.99 K");
-    assert_eq!(fold_tokens(999_995), "1.00 M");
-    assert_eq!(fold_tokens(10_000_000), "10.00 M");
-    assert_eq!(fold_tokens(100_000_000), "100.00 M");
-    assert_eq!(fold_tokens(1_780_000_000), "1.78 B");
-    assert_eq!(fold_tokens(1_000_000_000_000), "1.00 T");
+    // 固定两位小数, 单位紧挨数字
+    assert_eq!(fold_tokens(1_000), "1.00K");
+    assert_eq!(fold_tokens(1_500), "1.50K");
+    // 百分位四舍五入: 999.994K 保留, 999.995K 进位到 1.00M
+    assert_eq!(fold_tokens(999_994), "999.99K");
+    assert_eq!(fold_tokens(999_995), "1.00M");
+    assert_eq!(fold_tokens(10_000_000), "10.00M");
+    assert_eq!(fold_tokens(100_000_000), "100.00M");
+    assert_eq!(fold_tokens(1_780_000_000), "1.78B");
+    assert_eq!(fold_tokens(1_000_000_000_000), "1.00T");
 }
 
 #[test]
@@ -39,9 +39,9 @@ fn test_row_cells_number_style() {
     let folded = row_cells("k", &totals, NumberStyle::Folded);
     // Requests 恒千分位, 不参与折叠
     assert_eq!(folded[1], "1,234");
-    assert_eq!(folded[2], "10.00 M");
-    assert_eq!(folded[3], "1.50 K");
-    assert_eq!(folded[4], "1.78 B");
+    assert_eq!(folded[2], "10.00M");
+    assert_eq!(folded[3], "1.50K");
+    assert_eq!(folded[4], "1.78B");
     assert_eq!(folded[5], "999");
     assert_eq!(folded[6], fold_tokens(totals.total_tokens()));
 
