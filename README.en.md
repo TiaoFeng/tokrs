@@ -117,7 +117,7 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `-u, --until <YYYY-MM-DD>` | End date (inclusive), based on local time zone |
 | `--json` | Output in JSON format for easy processing by scripts (always raw integers; unaffected by `--raw`) |
 | `--raw` | Show token numbers in the table with thousands separators instead of K/M/B/T folding; the Requests column is unaffected |
-| `--price` | Open `pricing.json` in `$VISUAL`/`$EDITOR` (falling back to nano/vim/vi) and validate it on exit; no statistics are computed and other options are ignored |
+| `--price` | Open `pricing.json` in `$VISUAL`/`$EDITOR` (split on whitespace, quotes unsupported; falls back to nano/vim/vi on Unix and Notepad on Windows) and validate it on exit; no statistics are computed and other options are ignored |
 | `--threads <N>` | Parallel scan threads per app; default = min(CPU cores, 16, file count), 0 = default, 1 = serial; values above 16 are clamped to 16 with a warning; invalid values are rejected with an error |
 
 Example:
@@ -140,7 +140,7 @@ The first row of the output table, **Today**, shows the subtotal for the current
 
 - Self-reported costs currently come from the `cost` field in OpenCode, `costUsdTicks` in Grok (ignored when `costIsPartial=true`), and `usage.cost.total` in Pi;
 - Requests with an empty pricing table (all `null` values) and no self-reported costs are classified as `unpriced`; they are counted but not billed.
-- The pricing table is located at `~/.config/tokrs/pricing.json` (following `$XDG_CONFIG_HOME`); run `tokrs --price` to edit it directly (honors `$VISUAL`/`$EDITOR`; for VS Code set `EDITOR='code --wait'`, otherwise the editor returns before saving).
+- The pricing table is located at `~/.config/tokrs/pricing.json` (following `$XDG_CONFIG_HOME`); run `tokrs --price` to edit it directly (honors `$VISUAL`/`$EDITOR`, split on whitespace with no quote support; for VS Code set `EDITOR='code --wait'`, or `code.cmd --wait` on Windows, otherwise the editor returns before saving).
 
 When run for the first time, it automatically scans all existing models and adds `null` template entries (skipping the `unknown` catch-all name); simply enter the price to calculate the cost.
 
