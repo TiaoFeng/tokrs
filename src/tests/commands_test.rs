@@ -60,6 +60,12 @@ fn test_build_rows_by_day() {
 }
 
 #[test]
+fn test_cli_price_flag() {
+    let cli = Cli::try_parse_from(["tokrs", "--price"]).unwrap();
+    assert!(cli.price);
+}
+
+#[test]
 fn test_resolve_threads() {
     // 缺省/0 → auto(None)
     assert_eq!(resolve_threads(None), None);

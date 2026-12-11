@@ -106,7 +106,7 @@ $ tokrs --json
 tokrs 只有一个入口，通过参数控制统计范围与输出：
 
 ```
-tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--threads <N>]
+tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--price] [--threads <N>]
 ```
 
 | 参数 | 说明 |
@@ -117,6 +117,7 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `-u, --until <YYYY-MM-DD>` | 结束日期（含），按本地时区 |
 | `--json` | 以 JSON 输出，便于脚本二次处理（始终为原始整数，不受 `--raw` 影响） |
 | `--raw` | 表格中以千分位显示 token 数字，不折叠为 K/M/B/T；Requests 列不受影响 |
+| `--price` | 用 `$VISUAL`/`$EDITOR`（缺省依次探测 nano/vim/vi）打开 `pricing.json` 编辑，退出后校验；不统计，其他参数被忽略 |
 | `--threads <N>` | 每 app 并行扫描线程数；缺省 = min(CPU 核数, 16, 文件数)，0 视为缺省，1 = 串行；超过 16 提示后按 16 执行；非法值（负数/非数字）报错终止 |
 
 示例：
@@ -128,6 +129,7 @@ tokrs --app claude,opencode          # 只统计 Claude 与 OpenCode
 tokrs -s 2026-09-01 -u 2026-09-30    # 统计 9 月份
 tokrs --by model --json              # 按模型分组并输出 JSON
 tokrs --raw                          # 表格以千分位显示 token 数字
+tokrs --price                        # 打开价目表编辑
 ```
 
 输出表格首行 **Today** 为当天小计（无论是否使用日期筛选），末行 **Total** 为筛选范围内总计；Cost 列带 `*` 表示存在未定价请求（其成本未计入合计）。token 字段默认折叠为 K/M/B/T 并保留两位小数（如 `10.00M`），`--raw` 可恢复千分位；Requests 列始终为千分位。
@@ -138,7 +140,7 @@ tokrs --raw                          # 表格以千分位显示 token 数字
 
 - 自报成本目前来自 OpenCode 的 `cost` 字段、Grok 的 `costUsdTicks`（`costIsPartial=true` 时不采信）、Pi 的 `usage.cost.total`；
 - 定价表未填（全 `null`）且无自报成本的请求计入 `unpriced`，只计数不计价。
-- 定价表位于 `~/.config/tokrs/pricing.json`（遵循 `$XDG_CONFIG_HOME`）。
+- 定价表位于 `~/.config/tokrs/pricing.json`（遵循 `$XDG_CONFIG_HOME`）；可执行 `tokrs --price` 直接打开编辑（遵循 `$VISUAL`/`$EDITOR`，VS Code 请设 `EDITOR='code --wait'`，否则编辑器会在保存前返回）。
 
 > 仓库中`./pricing.json`是根据[opencode](https://opencode.ai/docs/zen/)的价格表，以供参考。
 > 如果需要使用，可执行命令：

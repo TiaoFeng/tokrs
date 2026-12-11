@@ -55,6 +55,11 @@ pub struct Cli {
     json: bool,
     #[arg(
         long,
+        help = "Open the pricing table in $VISUAL/$EDITOR and exit (other options ignored)"
+    )]
+    price: bool,
+    #[arg(
+        long,
         help = "Show raw token counts with thousands separators instead of K/M/B/T folding (table output only; JSON is always raw)"
     )]
     raw: bool,
@@ -87,6 +92,10 @@ fn resolve_threads(raw: Option<usize>) -> Option<usize> {
 
 /// cli运行函数
 pub fn run(cli: Cli) -> Result<(), AppError> {
+    // --price 是动作旗标: 打开价目表后即退出, 不扫描日志; 其余参数刻意忽略
+    if cli.price {
+        return apps::prince::edit_pricing();
+    }
     let app_kinds: Vec<AppKind> = if cli.app.is_empty() {
         AppKind::ALL.to_vec()
     } else {

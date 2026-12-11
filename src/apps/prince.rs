@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, io_err, json_err};
-use crate::io::load;
+use crate::io::{editor, load};
 use crate::model::UsageEntry;
 use crate::tokens::local_date;
 
@@ -116,6 +116,49 @@ pub fn pricing_path() -> Result<PathBuf, AppError> {
         _ => load::home_dir()?.join(".config"),
     };
     Ok(root.join("tokrs").join("pricing.json"))
+}
+
+/// 用编辑器打开价目表
+///
+/// 文件缺失时先建立父目录并写入默认模板; 编辑器退出后验证,
+/// 内容损坏则原样保留并报错(不回滚用户编辑).
+pub fn edit_pricing() -> Result<(), AppError> {
+    let path = pricing_path()?;
+    ensure_pricing_file(&path)?;
+    let editor = editor::resolve_editor().ok_or_else(|| {
+        io_err(
+            "open pricing table",
+            &path,
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no editor found; set $VISUAL or $EDITOR",
+            ),
+        )
+    })?;
+    editor::run(&editor, &path)?;
+    load_pricing(&path)?;
+    Ok(())
+}
+
+/// 确保价目表文件存在
+///
+/// 缺失时创建父目录并写入默认模板; 已存在则绝不改动.
+fn ensure_pricing_file(path: &Path) -> Result<(), AppError> {
+    if path.is_file() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io_err("create", dir, e))?;
+    }
+    let mut json = serde_json::to_string_pretty(&PricingFile::default()).map_err(|e| {
+        io_err(
+            "serialize",
+            path,
+            std::io::Error::other(format!("pricing table: {e}")),
+        )
+    })?;
+    json.push('\n');
+    std::fs::write(path, json).map_err(|e| io_err("write", path, e))
 }
 
 /// 加载价目表; 文件不存在返回空表; 解析失败返回 Corrupted(调用方据此终止, 不得回写)

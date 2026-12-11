@@ -106,7 +106,7 @@ $ tokrs --json
 tokrs has only one entry point; parameters are used to control the scope of the statistics and the output:
 
 ```
-tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--threads <N>]
+tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--price] [--threads <N>]
 ```
 
 | Parameter | Description |
@@ -117,6 +117,7 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `-u, --until <YYYY-MM-DD>` | End date (inclusive), based on local time zone |
 | `--json` | Output in JSON format for easy processing by scripts (always raw integers; unaffected by `--raw`) |
 | `--raw` | Show token numbers in the table with thousands separators instead of K/M/B/T folding; the Requests column is unaffected |
+| `--price` | Open `pricing.json` in `$VISUAL`/`$EDITOR` (falling back to nano/vim/vi) and validate it on exit; no statistics are computed and other options are ignored |
 | `--threads <N>` | Parallel scan threads per app; default = min(CPU cores, 16, file count), 0 = default, 1 = serial; values above 16 are clamped to 16 with a warning; invalid values are rejected with an error |
 
 Example:
@@ -128,6 +129,7 @@ tokrs --app claude,opencode          # Count only Claude and OpenCode
 tokrs -s 2026-09-01 -u 2026-09-30    # Count for September
 tokrs --by model --json              # Grouped by model and output as JSON
 tokrs --raw                          # Show token numbers with thousands separators
+tokrs --price                        # Open the pricing table for editing
 ```
 
 The first row of the output table, **Today**, shows the subtotal for the current day (regardless of whether date filtering is used), and the last row, **Total**, shows the grand total for the filtered range; entries in the Cost column marked with `*` indicate pending pricing requests (whose costs are not included in the totals). Token fields are folded to K/M/B/T with two decimal places by default (e.g. `10.00M`); `--raw` restores thousands separators. The Requests column always uses thousands separators.
@@ -138,7 +140,7 @@ The first row of the output table, **Today**, shows the subtotal for the current
 
 - Self-reported costs currently come from the `cost` field in OpenCode, `costUsdTicks` in Grok (ignored when `costIsPartial=true`), and `usage.cost.total` in Pi;
 - Requests with an empty pricing table (all `null` values) and no self-reported costs are classified as `unpriced`; they are counted but not billed.
-- The pricing table is located at `~/.config/tokrs/pricing.json` (following `$XDG_CONFIG_HOME`).
+- The pricing table is located at `~/.config/tokrs/pricing.json` (following `$XDG_CONFIG_HOME`); run `tokrs --price` to edit it directly (honors `$VISUAL`/`$EDITOR`; for VS Code set `EDITOR='code --wait'`, otherwise the editor returns before saving).
 
 When run for the first time, it automatically scans all existing models and adds `null` template entries (skipping the `unknown` catch-all name); simply enter the price to calculate the cost.
 
