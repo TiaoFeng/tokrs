@@ -303,3 +303,86 @@ fn test_load_missing_file_is_empty_but_corrupted_is_err() {
     ));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn test_unknown_pricing_keys_flags_typos() {
+    // 合法文件: 未知模型名与各覆盖块字段齐全时无告警
+    let ok = serde_json::json!({
+        "version": 1,
+        "models": {"m": [{
+            "since": "2026-01-01",
+            "force": true,
+            "input": 1.0,
+            "output": 2.0,
+            "cache_read": 0.1,
+            "cache_write": 0.2,
+            "long_context": {"above": 100, "input": 2.0},
+            "peak": {"hours": [[1, 2]], "utc_offset": 8, "output": 3.0}
+        }]}
+    });
+    assert!(unknown_pricing_keys(&ok).is_empty());
+    // 各层拼写错误逐一指出(排序后输出)
+    let bad = serde_json::json!({
+        "version": 1,
+        "extra": 1,
+        "models": {"m": [{
+            "inptu": 1.0,
+            "long_context": {"abov": 100},
+            "peak": {"utc_ofset": 8}
+        }]}
+    });
+    assert_eq!(
+        unknown_pricing_keys(&bad),
+        vec![
+            "extra",
+            "models.m[0].inptu",
+            "models.m[0].long_context.abov",
+            "models.m[0].peak.utc_ofset",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_edit_pricing_end_to_end() {
+    let dir = std::env::temp_dir().join(format!(
+        "tokrs-pricing-e2e-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = dir.join("pricing.json");
+    // 无编辑器: 报错且不创建文件(不留下副作用)
+    assert!(edit_pricing_with(&path, None).is_err());
+    assert!(!path.exists());
+    // 假编辑器(exec 参数 + 文件路径, 与 editor::run 的传参方式一致)
+    let editor = |script: &str| {
+        Some(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            script.to_string(),
+            "sh".to_string(),
+        ])
+    };
+    // 写入合法内容: 模板创建后由编辑器覆盖, 校验通过
+    edit_pricing_with(
+        &path,
+        editor(r#"printf '{"version":1,"models":{"m":[{"input":1.0}]}}' > "$1""#),
+    )
+    .unwrap();
+    assert_eq!(
+        load_pricing(&path).unwrap().models["m"][0].fields.input,
+        Some(1.0)
+    );
+    // 写入拼错的键: 报错且用户内容原样保留
+    let err = edit_pricing_with(
+        &path,
+        editor(r#"printf '{"version":1,"models":{"m":[{"inptu":1.0}]}}' > "$1""#),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("inptu"));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("inptu"));
+    std::fs::remove_dir_all(&dir).ok();
+}
