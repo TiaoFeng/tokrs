@@ -55,6 +55,11 @@ pub struct Cli {
     json: bool,
     #[arg(
         long,
+        help = "Show raw token counts with thousands separators instead of K/M/B/T folding (table output only; JSON is always raw)"
+    )]
+    raw: bool,
+    #[arg(
+        long,
         help = "Scan threads per app (default: min(CPU cores, 16, file count); 0 = default; >16 clamped to 16 with a warning; invalid values are rejected by the CLI parser)"
     )]
     threads: Option<usize>,
@@ -113,7 +118,12 @@ pub fn run(cli: Cli) -> Result<(), AppError> {
     if cli.json {
         cli_print::print_json(&rows, &total, &today);
     } else {
-        cli_print::print_report(&rows, &total, &today);
+        let style = if cli.raw {
+            cli_print::NumberStyle::Raw
+        } else {
+            cli_print::NumberStyle::Folded
+        };
+        cli_print::print_report(&rows, &total, &today, style);
     }
     Ok(())
 }

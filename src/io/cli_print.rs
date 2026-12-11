@@ -18,8 +18,22 @@ const HEADERS: [&str; 8] = [
     "Cost",
 ];
 
+/// Token 数字显示风格(仅影响表格; JSON 永远输出原始整数)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumberStyle {
+    /// 折叠为 K/M/B/T, 如 10.00 M
+    Folded,
+    /// 原始千分位, 如 10,000,000
+    Raw,
+}
+
 /// 输出最终报表业务函数
-pub fn print_report(rows: &[(String, TokenTotals)], total: &TokenTotals, today: &TokenTotals) {
+pub fn print_report(
+    rows: &[(String, TokenTotals)],
+    total: &TokenTotals,
+    today: &TokenTotals,
+    style: NumberStyle,
+) {
     if rows.is_empty() {
         println!(">_: No usage data found.");
         return;
@@ -27,11 +41,11 @@ pub fn print_report(rows: &[(String, TokenTotals)], total: &TokenTotals, today: 
     let mut table = Table::new();
     table.load_style(ASCII_HORIZONTAL_ONLY);
     table.set_header(HEADERS);
-    table.add_row(bold_row("Today", today));
+    table.add_row(bold_row("Today", today, style));
     for (key, totals) in rows {
-        table.add_row(row_cells(key, totals));
+        table.add_row(row_cells(key, totals, style));
     }
-    table.add_row(bold_row("Total", total));
+    table.add_row(bold_row("Total", total, style));
     println!("{table}");
     if total.unpriced > 0 {
         println!(
@@ -95,15 +109,21 @@ fn fmt_usd(cost: f64) -> String {
 }
 
 /// 生成普通行函数
-fn row_cells(key: &str, totals: &TokenTotals) -> Vec<String> {
+///
+/// Requests 恒为千分位; token 字段随 style 折叠或保留千分位
+fn row_cells(key: &str, totals: &TokenTotals, style: NumberStyle) -> Vec<String> {
+    let tokens = |n: u64| match style {
+        NumberStyle::Folded => fold_tokens(n),
+        NumberStyle::Raw => thousands(n),
+    };
     vec![
         key.to_string(),
         thousands(totals.requests),
-        thousands(totals.input_tokens),
-        thousands(totals.output_tokens),
-        thousands(totals.cache_read_tokens),
-        thousands(totals.cache_creation_tokens),
-        thousands(totals.total_tokens()),
+        tokens(totals.input_tokens),
+        tokens(totals.output_tokens),
+        tokens(totals.cache_read_tokens),
+        tokens(totals.cache_creation_tokens),
+        tokens(totals.total_tokens()),
         cost_text(totals),
     ]
 }
@@ -111,11 +131,43 @@ fn row_cells(key: &str, totals: &TokenTotals) -> Vec<String> {
 /// 返回加粗的行
 ///
 /// 用于Today行加粗显示
-fn bold_row(key: &str, totals: &TokenTotals) -> Vec<Cell> {
-    row_cells(key, totals)
+fn bold_row(key: &str, totals: &TokenTotals, style: NumberStyle) -> Vec<Cell> {
+    row_cells(key, totals, style)
         .into_iter()
         .map(|c| Cell::new(c).add_attribute(Attribute::Bold))
         .collect()
+}
+
+/// 折叠 token 数字为 K/M/B/T, 固定两位小数
+///
+/// 小于 1000 原样输出; 四舍五入后达到 1000.00 且有更大单位时升一级,
+/// 避免出现 "1000.00 K"; 全程整数运算(u128 防溢出), 避免浮点误差.
+fn fold_tokens(n: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("K", 1_000),
+        ("M", 1_000_000),
+        ("B", 1_000_000_000),
+        ("T", 1_000_000_000_000),
+    ];
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let mut idx = UNITS.iter().rposition(|(_, unit)| n >= *unit).unwrap_or(0);
+    loop {
+        let unit = u128::from(UNITS[idx].1);
+        // 四舍五入到百分位
+        let hundredths = (u128::from(n) * 100 + unit / 2) / unit;
+        if hundredths >= 100_000 && idx + 1 < UNITS.len() {
+            idx += 1;
+            continue;
+        }
+        return format!(
+            "{}.{:02} {}",
+            hundredths / 100,
+            hundredths % 100,
+            UNITS[idx].0
+        );
+    }
 }
 
 /// 用于每三位标记','

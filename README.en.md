@@ -20,6 +20,7 @@ A local token usage statistics CLI written in Rust. It reads log and database fi
 - The `pricing.json` pricing table supports time-based pricing per model, long-context surcharges, and peak-hour surcharges
 - During statistics generation, automatically adds an empty template for missing models in the pricing table without overwriting existing entries
 - Supports multithreading: use `--threads N` to specify the number of parallel threads per app (default = min(number of CPU cores, 16, number of files); `--threads 1` runs in series)
+- Token numbers in the table are folded to K/M/B/T by default (two decimal places); `--raw` restores thousands separators. `--json` always outputs raw integers
 - Supports `--json` format output
 
 ## Installation
@@ -35,48 +36,48 @@ Or build from source (see the “Building from Source” section below).
 $ tokrs
 
 --------------------------------------------------------------------------------------------------
- Key        Requests   Input        Output      Cache Read    Cache Write   Total         Cost    
+ Key        Requests   Input      Output     Cache Read   Cache Write   Total        Cost
 ==================================================================================================
- Today      128        18,432       96,510      1,204,881     88,000        1,407,823     $4.21   
+ Today      128        18.43 K    96.51 K    1.20 M       88.00 K       1.41 M       $4.21
 --------------------------------------------------------------------------------------------------
- claude     3,412      1,204,553    2,891,004   88,312,440    6,501,220     98,909,217    $156.20 
+ claude     3,412      1.20 M     2.89 M     88.31 M      6.50 M        98.91 M      $156.20
 --------------------------------------------------------------------------------------------------
- codex      1,208      601,220      1,100,322   40,122,884    0             41,824,426    $61.03  
+ codex      1,208      601.22 K   1.10 M     40.12 M      0             41.82 M      $61.03
 --------------------------------------------------------------------------------------------------
- opencode   875        320,110      441,027     12,088,340    1,022,884     13,872,361    $21.55  
+ opencode   875        320.11 K   441.03 K   12.09 M      1.02 M        13.87 M      $21.55
 --------------------------------------------------------------------------------------------------
- gemini     642        220,481      310,224     18,204,112    0             18,734,817    $12.77* 
+ gemini     642        220.48 K   310.22 K   18.20 M      0             18.73 M      $12.77*
 --------------------------------------------------------------------------------------------------
- Total      6,137      2,346,396    4,839,087   159,932,657   7,612,104     174,730,244   $251.55*
+ Total      6,137      2.35 M     4.84 M     159.93 M     7.61 M        174.73 M     $251.55*
 --------------------------------------------------------------------------------------------------
   * 64 request(s) unpriced, cost not counted
 
 $ tokrs --by model --app claude --since 2026-09-01
 
--------------------------------------------------------------------------------------------------------------------
- Key                          Requests   Input       Output      Cache Read   Cache Write   Total       Cost    
-===================================================================================================================
- Today                        128        18,432      96,510      1,204,881    88,000        1,407,823   $4.21   
--------------------------------------------------------------------------------------------------------------------
- claude/claude-sonnet-4-5     96         18,220      88,431      1,204,881    88,000        1,399,532   $4.19   
--------------------------------------------------------------------------------------------------------------------
- claude/claude-opus-4-6       32         212         7,941       0            0             8,153       $0.13   
--------------------------------------------------------------------------------------------------------------------
- Total                        128        18,432      96,510      1,204,881    88,000        1,407,823   $4.21 
--------------------------------------------------------------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------------
+ Key                          Requests   Input      Output     Cache Read   Cache Write   Total      Cost
+=============================================================================================================
+ Today                        128        18.43 K    96.51 K    1.20 M       88.00 K       1.41 M     $4.21
+-------------------------------------------------------------------------------------------------------------
+ claude/claude-sonnet-4-5     96         18.22 K    88.43 K    1.20 M       88.00 K       1.40 M     $4.19
+-------------------------------------------------------------------------------------------------------------
+ claude/claude-opus-4-6       32         212        7.94 K     0            0             8.15 K     $0.13
+-------------------------------------------------------------------------------------------------------------
+ Total                        128        18.43 K    96.51 K    1.20 M       88.00 K       1.41 M     $4.21
+-------------------------------------------------------------------------------------------------------------
 $ tokrs --by day
 
-----------------------------------------------------------------------------------------------------
- Key          Requests   Input        Output      Cache Read    Cache Write   Total         Cost    
-====================================================================================================
- Today        128        18,432       96,510      1,204,881     88,000        1,407,823     $4.21   
-----------------------------------------------------------------------------------------------------
- 2026-08-30   210        40,112       122,008     3,110,220     210,004       3,482,344     $9.88   
-----------------------------------------------------------------------------------------------------
- 2026-08-31   165        22,881       90,220      2,011,442     88,000        2,212,543     $6.42   
-----------------------------------------------------------------------------------------------------
- 2026-09-01   128        18,432       96,510      1,204,881     88,000        1,407,823     $4.21   
-----------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------
+ Key          Requests   Input      Output     Cache Read   Cache Write   Total        Cost
+======================================================================================================
+ Today        128        18.43 K    96.51 K    1.20 M       88.00 K       1.41 M       $4.21
+------------------------------------------------------------------------------------------------------
+ 2026-08-30   210        40.11 K    122.01 K   3.11 M       210.00 K      3.48 M       $9.88
+------------------------------------------------------------------------------------------------------
+ 2026-08-31   165        22.88 K    90.22 K    2.01 M       88.00 K       2.21 M       $6.42
+------------------------------------------------------------------------------------------------------
+ 2026-09-01   128        18.43 K    96.51 K    1.20 M       88.00 K       1.41 M       $4.21
+------------------------------------------------------------------------------------------------------
 
 $ tokrs --json
 {
@@ -105,7 +106,7 @@ $ tokrs --json
 tokrs has only one entry point; parameters are used to control the scope of the statistics and the output:
 
 ```
-tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--threads <N>]
+tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--threads <N>]
 ```
 
 | Parameter | Description |
@@ -114,7 +115,8 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `--by <GROUP>` | Grouping method: `app` (default) / `model` / `day` |
 | `-s, --since <YYYY-MM-DD>` | Start date (inclusive), based on local time zone |
 | `-u, --until <YYYY-MM-DD>` | End date (inclusive), based on local time zone |
-| `--json` | Output in JSON format for easy processing by scripts |
+| `--json` | Output in JSON format for easy processing by scripts (always raw integers; unaffected by `--raw`) |
+| `--raw` | Show token numbers in the table with thousands separators instead of K/M/B/T folding; the Requests column is unaffected |
 | `--threads <N>` | Parallel scan threads per app; default = min(CPU cores, 16, file count), 0 = default, 1 = serial; values above 16 are clamped to 16 with a warning; invalid values are rejected with an error |
 
 Example:
@@ -125,9 +127,10 @@ tokrs --by day                       # Grouped by date
 tokrs --app claude,opencode          # Count only Claude and OpenCode
 tokrs -s 2026-09-01 -u 2026-09-30    # Count for September
 tokrs --by model --json              # Grouped by model and output as JSON
+tokrs --raw                          # Show token numbers with thousands separators
 ```
 
-The first row of the output table, **Today**, shows the subtotal for the current day (regardless of whether date filtering is used), and the last row, **Total**, shows the grand total for the filtered range; entries in the Cost column marked with `*` indicate pending pricing requests (whose costs are not included in the totals).
+The first row of the output table, **Today**, shows the subtotal for the current day (regardless of whether date filtering is used), and the last row, **Total**, shows the grand total for the filtered range; entries in the Cost column marked with `*` indicate pending pricing requests (whose costs are not included in the totals). Token fields are folded to K/M/B/T with two decimal places by default (e.g. `10.00 M`); `--raw` restores thousands separators. The Requests column always uses thousands separators.
 
 ## Pricing Table
 
