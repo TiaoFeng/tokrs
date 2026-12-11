@@ -120,11 +120,11 @@ pub fn pricing_path() -> Result<PathBuf, AppError> {
 
 /// 用编辑器打开价目表
 ///
-/// 文件缺失时先建立父目录并写入默认模板; 编辑器退出后验证,
+/// 先解析编辑器再创建文件(无编辑器时不留下副作用);
+/// 文件缺失时建立父目录并写入默认模板; 编辑器退出后验证,
 /// 内容损坏则原样保留并报错(不回滚用户编辑).
 pub fn edit_pricing() -> Result<(), AppError> {
     let path = pricing_path()?;
-    ensure_pricing_file(&path)?;
     let editor = editor::resolve_editor().ok_or_else(|| {
         io_err(
             "open pricing table",
@@ -135,6 +135,7 @@ pub fn edit_pricing() -> Result<(), AppError> {
             ),
         )
     })?;
+    ensure_pricing_file(&path)?;
     editor::run(&editor, &path)?;
     load_pricing(&path)?;
     Ok(())
