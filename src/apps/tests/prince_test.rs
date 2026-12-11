@@ -256,6 +256,28 @@ fn test_sync_skips_models_covered_by_prefix() {
 }
 
 #[test]
+fn test_ensure_pricing_file_creates_default_and_keeps_existing() {
+    let dir = std::env::temp_dir().join(format!(
+        "tokrs-pricing-edit-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = dir.join("pricing.json");
+    // 缺失: 创建父目录并写入默认模板
+    ensure_pricing_file(&path).unwrap();
+    assert_eq!(load_pricing(&path).unwrap(), PricingFile::default());
+    // 已存在: 内容原样保留
+    std::fs::write(&path, r#"{"version":1,"models":{"m":[{"input":1.0}]}}"#).unwrap();
+    ensure_pricing_file(&path).unwrap();
+    let table = load_pricing(&path).unwrap();
+    assert_eq!(table.models["m"][0].fields.input, Some(1.0));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn test_load_missing_file_is_empty_but_corrupted_is_err() {
     let dir = std::env::temp_dir().join(format!(
         "tokrs-pricing-missing-{}-{}",
