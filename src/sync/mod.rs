@@ -443,3 +443,7 @@ impl Drop for SyncLock {
     }
 }
 
+#[cfg(test)]
+#[path = "tests/e2e_test.rs"]
+mod e2e_tests;
+

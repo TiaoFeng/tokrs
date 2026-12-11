@@ -1,0 +1,393 @@
+//! 端到端測試: 記憶體中的迷你 WebDAV 伺服器 + 兩台模擬裝置
+//!
+//! 不需要網路、憑證或使用者的真實目錄; 每台裝置有自己的快取與狀態。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::model::AppKind;
+use crate::sync::crypto;
+use crate::sync::webdav::{HttpRequest, HttpResponse, Transport, WebDav};
+
+const BASE: &str = "https://dav.example.com/dav/";
+const PASS: &str = "test passphrase";
+const TS: i64 = 1_796_500_000;
+const NOW: i64 = TS + 3_600;
+
+// ─── 迷你 WebDAV 伺服器 ──────────────────────────────────────
+
+#[derive(Default)]
+struct FakeDav {
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, Vec<u8>>,
+    etags: BTreeMap<String, String>,
+    counter: u64,
+}
+
+impl FakeDav {
+    fn handle(&mut self, request: HttpRequest) -> HttpResponse {
+        let path = request
+            .url
+            .strip_prefix(BASE)
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string();
+        match request.method.as_str() {
+            "MKCOL" => self.mkcol(&path),
+            "PROPFIND" => self.propfind(&path),
+            "GET" => self.get(&path),
+            "PUT" => self.put(&path, &request),
+            _ => response(405),
+        }
+    }
+
+    fn mkcol(&mut self, path: &str) -> HttpResponse {
+        if self.dirs.contains(path) {
+            return response(405);
+        }
+        if let Some(parent) = path.rsplit_once('/').map(|(parent, _)| parent)
+            && !self.dirs.contains(parent)
+        {
+            return response(409);
+        }
+        self.dirs.insert(path.to_string());
+        response(201)
+    }
+
+    fn children(&self, path: &str) -> (Vec<String>, Vec<String>) {
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}/")
+        };
+        let direct = |candidate: &str| {
+            candidate != path
+                && candidate.starts_with(&prefix)
+                && !candidate[prefix.len()..].contains('/')
+        };
+        let dirs = self
+            .dirs
+            .iter()
+            .filter(|dir| direct(dir))
+            .cloned()
+            .collect();
+        let files = self
+            .files
+            .keys()
+            .filter(|file| direct(file))
+            .cloned()
+            .collect();
+        (dirs, files)
+    }
+
+    fn propfind(&self, path: &str) -> HttpResponse {
+        if !path.is_empty() && !self.dirs.contains(path) {
+            return response(404);
+        }
+        let (dirs, files) = self.children(path);
+        let mut xml =
+            String::from(r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">"#);
+        for dir in dirs {
+            xml.push_str(&format!(
+                r#"<d:response><d:href>{BASE}{dir}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>"#
+            ));
+        }
+        for file in files {
+            let etag = self.etags.get(&file).cloned().unwrap_or_default();
+            xml.push_str(&format!(
+                r#"<d:response><d:href>{BASE}{file}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{etag}</d:getetag></d:prop></d:propstat></d:response>"#
+            ));
+        }
+        xml.push_str("</d:multistatus>");
+        HttpResponse {
+            status: 207,
+            headers: Vec::new(),
+            body: xml.into_bytes(),
+        }
+    }
+
+    fn get(&self, path: &str) -> HttpResponse {
+        match self.files.get(path) {
+            Some(body) => HttpResponse {
+                status: 200,
+                headers: vec![(
+                    "ETag".to_string(),
+                    self.etags.get(path).cloned().unwrap_or_default(),
+                )],
+                body: body.clone(),
+            },
+            None => response(404),
+        }
+    }
+
+    fn put(&mut self, path: &str, request: &HttpRequest) -> HttpResponse {
+        if let Some(parent) = path.rsplit_once('/').map(|(parent, _)| parent)
+            && !self.dirs.contains(parent)
+        {
+            return response(409);
+        }
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        };
+        let current = self.etags.get(path).cloned();
+        if header("If-None-Match").as_deref() == Some("*") && current.is_some() {
+            return response(412);
+        }
+        if let Some(expected) = header("If-Match")
+            && current.as_deref() != Some(expected.as_str())
+        {
+            return response(412);
+        }
+        self.counter += 1;
+        let etag = format!("\"{}\"", self.counter);
+        self.files.insert(path.to_string(), request.body.clone());
+        self.etags.insert(path.to_string(), etag.clone());
+        HttpResponse {
+            status: 201,
+            headers: vec![("ETag".to_string(), etag)],
+            body: Vec::new(),
+        }
+    }
+}
+
+fn response(status: u16) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
+}
+
+struct FakeTransport {
+    dav: Arc<Mutex<FakeDav>>,
+}
+
+impl Transport for FakeTransport {
+    fn send(&self, request: HttpRequest) -> Result<HttpResponse, AppError> {
+        Ok(self.dav.lock().unwrap().handle(request))
+    }
+}
+
+// ─── 模擬裝置 ───────────────────────────────────────────────
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("tokrs-e2e-{}-{tag}-{unique}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct Device {
+    remote: remote::Remote,
+    state: SyncState,
+    cache: state::Cache,
+    _temp: TempDir,
+}
+
+fn device(shared: &Arc<Mutex<FakeDav>>, id: &str) -> Device {
+    let temp = TempDir::new(id);
+    let dav = WebDav::with_transport(
+        Arc::new(FakeTransport {
+            dav: Arc::clone(shared),
+        }),
+        BASE,
+        "user",
+        "password",
+    );
+    let salt = crypto::random_salt().unwrap();
+    let remote = remote::Remote::new(dav, Zeroizing::new(PASS.to_string()), salt);
+    let state = SyncState {
+        device_id: id.to_string(),
+        ..SyncState::default()
+    };
+    Device {
+        remote,
+        state,
+        cache: state::Cache::at(temp.path.join("cache")),
+        _temp: temp,
+    }
+}
+
+impl Device {
+    fn sync(&mut self, local: Vec<UsageEntry>, name: &str) -> SyncOutcome {
+        sync_with(
+            &mut self.remote,
+            &mut self.state,
+            &self.cache,
+            local,
+            name,
+            NOW,
+        )
+        .unwrap()
+    }
+}
+
+fn entry(input: u64) -> UsageEntry {
+    UsageEntry::new(
+        AppKind::Claude,
+        "claude-sonnet-4-5".to_string(),
+        Some("session-1".to_string()),
+        TS,
+        input,
+        10,
+        0,
+        0,
+        None,
+    )
+}
+
+/// 合併某裝置快取中的全部紀錄後, 輸入 token 總數
+fn merged_input_tokens(device: &Device) -> u64 {
+    let cached = device.cache.read_all().unwrap();
+    merge::merge_with_local(Vec::new(), cached, &device.state.devices)
+        .iter()
+        .map(|item| item.entry.input_tokens)
+        .sum()
+}
+
+// ─── 測試 ───────────────────────────────────────────────────
+
+#[test]
+fn two_devices_accumulate() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    let mut beta = device(&shared, "device-beta");
+
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+    beta.sync(vec![entry(2_000_000_000)], "beta");
+    alpha.sync(Vec::new(), "alpha");
+
+    // 兩台裝置的快取都含對方的紀錄, 合計一致
+    assert_eq!(merged_input_tokens(&alpha), 3_000_000_000);
+    assert_eq!(merged_input_tokens(&beta), 3_000_000_000);
+}
+
+#[test]
+fn overlapping_records_count_once() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    let mut beta = device(&shared, "device-beta");
+
+    let same = entry(1_000_000_000);
+    alpha.sync(vec![same.clone()], "alpha");
+    beta.sync(vec![same], "beta");
+    alpha.sync(Vec::new(), "alpha");
+
+    assert_eq!(merged_input_tokens(&alpha), 1_000_000_000);
+}
+
+#[test]
+fn remote_history_survives_local_log_cleanup() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    let mut beta = device(&shared, "device-beta");
+
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+    // 本機日誌被清空後再同步: 遠端日檔案必須保持原樣
+    alpha.sync(Vec::new(), "alpha");
+    beta.sync(Vec::new(), "beta");
+
+    assert_eq!(merged_input_tokens(&beta), 1_000_000_000);
+}
+
+#[test]
+fn repeated_sync_is_idempotent() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    let local = vec![entry(1_000_000_000)];
+
+    let first = alpha.sync(local.clone(), "alpha");
+    let second = alpha.sync(local, "alpha");
+
+    assert_eq!(first.pushed, 1);
+    assert_eq!(second.pushed, 0);
+    assert_eq!(merged_input_tokens(&alpha), 1_000_000_000);
+}
+
+#[test]
+fn wrong_passphrase_sync_is_refused_before_writing() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    let temp = TempDir::new("intruder-sync");
+    let dav = WebDav::with_transport(
+        Arc::new(FakeTransport {
+            dav: Arc::clone(&shared),
+        }),
+        BASE,
+        "user",
+        "password",
+    );
+    let salt = crypto::random_salt().unwrap();
+    let mut intruder_remote = remote::Remote::new(dav, Zeroizing::new("wrong".to_string()), salt);
+    let mut intruder_state = SyncState {
+        device_id: "device-intruder".to_string(),
+        ..SyncState::default()
+    };
+    let cache = state::Cache::at(temp.path.join("cache"));
+    let result = sync_with(
+        &mut intruder_remote,
+        &mut intruder_state,
+        &cache,
+        vec![entry(5)],
+        "intruder",
+        NOW,
+    );
+    assert!(result.is_err());
+    assert!(
+        !shared
+            .lock()
+            .unwrap()
+            .dirs
+            .iter()
+            .any(|dir| dir.contains("device-intruder"))
+    );
+}
+
+#[test]
+fn wrong_passphrase_cannot_read_remote() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    let temp = TempDir::new("intruder");
+    let dav = WebDav::with_transport(
+        Arc::new(FakeTransport {
+            dav: Arc::clone(&shared),
+        }),
+        BASE,
+        "user",
+        "password",
+    );
+    let salt = crypto::random_salt().unwrap();
+    let mut intruder = remote::Remote::new(dav, Zeroizing::new("wrong".to_string()), salt);
+    let devices = intruder.list().unwrap();
+    let (day, meta) = devices[0].days.iter().next().unwrap();
+    assert!(intruder.read_day(&devices[0].device, *day, meta).is_err());
+    drop(temp);
+}
