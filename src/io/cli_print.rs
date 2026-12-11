@@ -59,7 +59,26 @@ pub fn print_report(
 ///
 /// 使用serde_json格式化输出
 pub fn print_json(rows: &[(String, TokenTotals)], total: &TokenTotals, today: &TokenTotals) {
-    let doc = json!({
+    print_json_impl(rows, total, today, &[]);
+}
+
+/// 输出合并视图的json(额外带各裝置小计)
+pub fn print_json_with_devices(
+    rows: &[(String, TokenTotals)],
+    total: &TokenTotals,
+    today: &TokenTotals,
+    devices: &[(String, TokenTotals)],
+) {
+    print_json_impl(rows, total, today, devices);
+}
+
+fn print_json_impl(
+    rows: &[(String, TokenTotals)],
+    total: &TokenTotals,
+    today: &TokenTotals,
+    devices: &[(String, TokenTotals)],
+) {
+    let mut doc = json!({
         "rows": rows
             .iter()
             .map(|(key, totals)| json!({ "key": key, "totals": totals_json(totals) }))
@@ -67,7 +86,38 @@ pub fn print_json(rows: &[(String, TokenTotals)], total: &TokenTotals, today: &T
         "total": totals_json(total),
         "today": totals_json(today),
     });
+    if !devices.is_empty() {
+        doc["devices"] = json!(
+            devices
+                .iter()
+                .map(|(device, totals)| json!({ "device": device, "totals": totals_json(totals) }))
+                .collect::<Vec<_>>()
+        );
+    }
     println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+}
+
+/// 输出各裝置小计(仅 `--merged` 时调用)
+pub fn print_device_summary(devices: &[(String, TokenTotals)], style: NumberStyle) {
+    if devices.is_empty() {
+        return;
+    }
+    let mut table = Table::new();
+    table.load_style(ASCII_HORIZONTAL_ONLY);
+    table.set_header(["Device", "Requests", "Total", "Cost"]);
+    for (device, totals) in devices {
+        let total = match style {
+            NumberStyle::Folded => fold_tokens(totals.total_tokens()),
+            NumberStyle::Raw => thousands(totals.total_tokens()),
+        };
+        table.add_row(vec![
+            device.clone(),
+            thousands(totals.requests),
+            total,
+            cost_text(totals),
+        ]);
+    }
+    println!("{table}");
 }
 
 /// 输出每个json块的格式

@@ -1,0 +1,266 @@
+//! 遠端佈局與讀寫
+//!
+//! 伺服器上的結構(全部是密文):
+//!
+//! ```text
+//! tokrs/
+//!   <device-id>/
+//!     device.enc              # 裝置顯示名等中介資料
+//!     usage-YYYY-MM-DD.enc    # 該 UTC 日的用量紀錄(JSONL -> zstd -> 加密)
+//! ```
+//!
+//! 每台裝置只寫自己的目錄, 因此不存在共享可變檔案, 也就沒有寫入衝突。
+//! 日檔案由擁有者重寫, 內容只增不減(見 `sync::run`)。
+
+use std::collections::BTreeMap;
+use std::io::Read;
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::crypto::{self, FileKind, KeyCache, Salt};
+use super::merge::SyncRecord;
+use super::webdav::{Precondition, RemoteMeta, WebDav};
+use crate::error::{AppError, crypto_err};
+
+/// 遠端根目錄
+pub const ROOT: &str = "tokrs";
+/// 裝置中介資料檔名
+pub const DEVICE_META_FILE: &str = "device.enc";
+/// 日檔案前綴
+pub const USAGE_PREFIX: &str = "usage-";
+/// 日檔案後綴
+pub const USAGE_SUFFIX: &str = ".enc";
+
+/// 解壓後內容上限, 防止異常檔案耗盡記憶體
+const MAX_PLAINTEXT: u64 = 256 * 1024 * 1024;
+
+/// 裝置中介資料
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceMeta {
+    pub v: u32,
+    pub name: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// 遠端某裝置目錄的內容
+#[derive(Debug, Clone, Default)]
+pub struct DeviceFiles {
+    pub device: String,
+    /// `device.enc` 的版本資訊
+    pub meta: Option<RemoteMeta>,
+    /// 日 → 版本資訊
+    pub days: BTreeMap<NaiveDate, RemoteMeta>,
+}
+
+/// 遠端讀寫(持有口令與金鑰快取)
+pub struct Remote {
+    dav: WebDav,
+    passphrase: Zeroizing<String>,
+    keys: KeyCache,
+    salt: Salt,
+}
+
+impl Remote {
+    pub fn new(dav: WebDav, passphrase: Zeroizing<String>, salt: Salt) -> Self {
+        Self {
+            dav,
+            passphrase,
+            keys: KeyCache::new(),
+            salt,
+        }
+    }
+
+    /// 建立遠端根目錄
+    pub fn ensure_root(&self) -> Result<(), AppError> {
+        self.dav.mkcol(&format!("{ROOT}/"))
+    }
+
+    /// 建立裝置目錄
+    pub fn ensure_device_dir(&self, device: &str) -> Result<(), AppError> {
+        self.dav.mkcol(&device_path(device))
+    }
+
+    /// 列出所有裝置與其檔案
+    pub fn list(&self) -> Result<Vec<DeviceFiles>, AppError> {
+        let mut devices = Vec::new();
+        for entry in self.dav.propfind(&format!("{ROOT}/"))? {
+            if !entry.is_dir {
+                continue;
+            }
+            let mut files = DeviceFiles {
+                device: entry.name.clone(),
+                ..DeviceFiles::default()
+            };
+            for file in self.dav.propfind(&device_path(&entry.name))? {
+                if file.is_dir {
+                    continue;
+                }
+                if file.name == DEVICE_META_FILE {
+                    files.meta = Some(file.meta);
+                } else if let Some(day) = day_from_name(&file.name) {
+                    files.days.insert(day, file.meta);
+                }
+            }
+            devices.push(files);
+        }
+        devices.sort_by(|a, b| a.device.cmp(&b.device));
+        Ok(devices)
+    }
+
+    /// 讀取並解密裝置中介資料
+    pub fn read_device_meta(&mut self, device: &str) -> Result<Option<DeviceMeta>, AppError> {
+        let path = format!("{}{DEVICE_META_FILE}", device_path(device));
+        let Some((blob, _)) = self.dav.get(&path)? else {
+            return Ok(None);
+        };
+        let aad = crypto::aad(FileKind::Device, device, None);
+        let plain = crypto::open(&blob, &self.passphrase, &aad, &mut self.keys)?;
+        match serde_json::from_slice(&plain) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) => {
+                eprintln!(">_: ignoring malformed device metadata '{path}': {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// 讀取並解密某日的用量紀錄
+    pub fn read_day(
+        &mut self,
+        device: &str,
+        day: NaiveDate,
+        _meta: &RemoteMeta,
+    ) -> Result<Vec<SyncRecord>, AppError> {
+        let path = day_path(device, day);
+        let Some((blob, _)) = self.dav.get(&path)? else {
+            return Ok(Vec::new());
+        };
+        let aad = crypto::aad(FileKind::Usage, device, Some(day));
+        let plain = crypto::open(&blob, &self.passphrase, &aad, &mut self.keys)?;
+        let mut decoder = zstd::stream::read::Decoder::new(plain.as_slice())
+            .map_err(|err| crypto_err(&path, format!("zstd: {err}")))?;
+        let mut decompressed = Vec::new();
+        decoder
+            .by_ref()
+            .take(MAX_PLAINTEXT + 1)
+            .read_to_end(&mut decompressed)
+            .map_err(|err| crypto_err(&path, format!("zstd: {err}")))?;
+        if decompressed.len() as u64 > MAX_PLAINTEXT {
+            return Err(crypto_err(&path, "decompressed content exceeds the limit"));
+        }
+        let mut records = Vec::new();
+        for line in decompressed.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice(line) {
+                Ok(record) => records.push(record),
+                Err(err) => eprintln!(">_: skipping malformed record in '{path}': {err}"),
+            }
+        }
+        Ok(records)
+    }
+
+    /// 加密並上傳某日的用量紀錄; 前置條件失敗回 `None`
+    pub fn write_day(
+        &mut self,
+        device: &str,
+        day: NaiveDate,
+        records: &[SyncRecord],
+        precondition: Precondition<'_>,
+    ) -> Result<Option<RemoteMeta>, AppError> {
+        let path = day_path(device, day);
+        let mut serialized = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut serialized, record)
+                .map_err(|err| crypto_err(&path, err.to_string()))?;
+            serialized.push(b'\n');
+        }
+        let compressed = zstd::stream::encode_all(serialized.as_slice(), 3)
+            .map_err(|err| crypto_err(&path, format!("zstd: {err}")))?;
+        let aad = crypto::aad(FileKind::Usage, device, Some(day));
+        let blob = crypto::seal(
+            &compressed,
+            &self.passphrase,
+            &self.salt,
+            &aad,
+            &mut self.keys,
+        )?;
+        self.dav.put(&path, &blob, precondition)
+    }
+
+    /// 加密並上傳裝置中介資料; 前置條件失敗回 `None`
+    pub fn write_device_meta(
+        &mut self,
+        device: &str,
+        meta: &DeviceMeta,
+        precondition: Precondition<'_>,
+    ) -> Result<Option<RemoteMeta>, AppError> {
+        let path = format!("{}{DEVICE_META_FILE}", device_path(device));
+        let plain = serde_json::to_vec(meta).map_err(|err| crypto_err(&path, err.to_string()))?;
+        let aad = crypto::aad(FileKind::Device, device, None);
+        let blob = crypto::seal(&plain, &self.passphrase, &self.salt, &aad, &mut self.keys)?;
+        self.dav.put(&path, &blob, precondition)
+    }
+}
+
+/// 裝置目錄路徑(結尾 `/`)
+pub fn device_path(device: &str) -> String {
+    format!("{ROOT}/{device}/")
+}
+
+/// 日檔案路徑
+pub fn day_path(device: &str, day: NaiveDate) -> String {
+    format!("{}{USAGE_PREFIX}{day}{USAGE_SUFFIX}", device_path(device))
+}
+
+/// 從檔名解析日期
+pub fn day_from_name(name: &str) -> Option<NaiveDate> {
+    name.strip_prefix(USAGE_PREFIX)?
+        .strip_suffix(USAGE_SUFFIX)?
+        .parse()
+        .ok()
+}
+
+/// 檢查遠端檔案是否需要重新下載
+pub fn remote_changed(known: Option<&super::state::RemoteRecord>, meta: &RemoteMeta) -> bool {
+    let Some(known) = known else {
+        return true;
+    };
+    match (&known.etag, &meta.etag) {
+        (Some(a), Some(b)) => a != b,
+        (None, None) => match (&known.last_modified, &meta.last_modified) {
+            (Some(a), Some(b)) => a != b,
+            // 伺服器不提供版本資訊: 保守地重新下載(內容不變時只是白做一次)
+            _ => true,
+        },
+        // 一邊有一邊沒有: 無法比較, 保守重下
+        _ => true,
+    }
+}
+
+/// 把遠端中介資料轉成狀態記錄
+pub fn state_record(meta: &RemoteMeta) -> super::state::RemoteRecord {
+    super::state::RemoteRecord {
+        etag: meta.etag.clone(),
+        last_modified: meta.last_modified.clone(),
+    }
+}
+
+/// 由上傳時的中介資料(可能缺 ETag)補齊版本
+pub fn precondition_for<'a>(
+    known: Option<&'a super::state::RemoteRecord>,
+    exists: bool,
+) -> Precondition<'a> {
+    if !exists {
+        Precondition::MustNotExist
+    } else {
+        match known.and_then(|record| record.etag.as_deref()) {
+            Some(etag) => Precondition::Match(etag),
+            None => Precondition::Any,
+        }
+    }
+}
