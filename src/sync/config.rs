@@ -244,14 +244,16 @@ fn read_secret(prompt: &str) -> Result<String, AppError> {
         .flush()
         .map_err(|err| io_err("write prompt", Path::new("<stdout>"), err))?;
     let mut line = String::new();
-    let guard = EchoGuard::disable();
-    let echo_disabled = guard.is_some();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|err| io_err("read secret", Path::new("<stdin>"), err))?;
-    // 先恢復回顯再補換行, 錯誤路徑由 guard 的 Drop 負責恢復
-    drop(guard);
+    // 作用域結束即恢復回顯(錯誤路徑同樣由 guard 的 Drop 還原), 再補換行
+    let echo_disabled = {
+        let guard = EchoGuard::disable();
+        let disabled = guard.is_some();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| io_err("read secret", Path::new("<stdin>"), err))?;
+        disabled
+    };
     println!();
     if !echo_disabled {
         eprintln!("warning: cannot disable terminal echo on this platform; input will be visible");
