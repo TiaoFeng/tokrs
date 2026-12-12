@@ -121,7 +121,7 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `--price` | 用 `$VISUAL`/`$EDITOR`（按空白切分，不支持引号；缺省时 Unix 依次探测 nano/vim/vi，Windows 用记事本）打开 `pricing.json` 编辑，退出后校验；不统计，其他参数被忽略 |
 | `--threads <N>` | 每 app 并行扫描线程数；缺省 = min(CPU 核数, 16, 文件数)，0 视为缺省，1 = 串行；超过 16 提示后按 16 执行；非法值（负数/非数字）报错终止 |
 | `--merged` | 合并已同步到本机缓存的其他装置用量（先执行 `tokrs sync`），并在报表后附装置小计 |
-| `sync` | WebDAV 同步子命令：`tokrs sync`（先拉后推）、`sync status`、`sync devices`、`sync rename <name>` |
+| `sync` | WebDAV 同步子命令：`tokrs sync`（先拉后推）、`sync init`（建立设定）、`sync status`、`sync devices`、`sync rename <name>` |
 
 示例：
 
@@ -231,16 +231,16 @@ tokrs 可以把各装置的用量纪录同步到一个 WebDAV 目录，`--merged
 
 ### 设定
 
-1. 建立 `~/.config/tokrs/sync.json`（权限 0600）：
+1. 初始化 `~/.config/tokrs/sync.json`（权限 0600）：
 
-```json
-{
-  "version": 1,
-  "url": "https://dav.example.com/dav/",
-  "account": "you@example.com",
-  "device_name": "laptop"
-}
+```bash
+tokrs sync init
+# 依序提示 WebDAV URL、帐号、装置名
+# 也可直接给旗标: tokrs sync init --url https://dav.example.com/dav/ \
+#   --account you@example.com --device-name laptop
 ```
+
+未设定时 `tokrs sync` 会提示先执行 `tokrs sync init`。已存在时会在 TTY 询问是否覆写；非互动环境需 `--force`。
 
 2. 用环境变量提供秘密（非互动环境必须）：
 
