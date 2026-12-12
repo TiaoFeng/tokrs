@@ -124,18 +124,22 @@ fn parse_wire(file: &Path, progress: &Progress) -> HashMap<String, UsageEntry> {
             format!("{agent_id}:{time_raw}:{model}:{input}:{output}:{cache_read}:{cache_creation}");
         match candidates.entry(key) {
             Entry::Vacant(vacant) => {
-                // kimi 无自报成本, 待定价表估价
-                vacant.insert(UsageEntry::new(
-                    AppKind::Kimi,
-                    model,
-                    session_id.clone(),
-                    created_at,
-                    input,
-                    output,
-                    cache_read,
-                    cache_creation,
-                    None,
-                ));
+                // kimi 无自报成本, 待定价表估价; 跨装置去重 id 只取
+                // agent 与毫秒原值(不含 model/用量: parser 改版不换键)
+                vacant.insert(
+                    UsageEntry::new(
+                        AppKind::Kimi,
+                        model,
+                        session_id.clone(),
+                        created_at,
+                        input,
+                        output,
+                        cache_read,
+                        cache_creation,
+                        None,
+                    )
+                    .with_entry_id(format!("{agent_id}:{time_raw}")),
+                );
             }
             // 签名一致即同一事件的 fork 副本, 面值定值记录内容相同, 保留先到者
             Entry::Occupied(_) => {}

@@ -86,7 +86,7 @@ pub fn run(insecure: bool) -> Result<SyncOutcome, AppError> {
     let config = config::SyncConfig::load()?;
     let url = config::normalize_url(&config.url, insecure)?;
     let password = config::webdav_password()?;
-    let passphrase = config::passphrase()?;
+    let (passphrase, passphrase_source) = config::passphrase_with_source()?;
     let _lock = SyncLock::acquire()?;
 
     let mut state = SyncState::load()?;
@@ -101,7 +101,28 @@ pub fn run(insecure: bool) -> Result<SyncOutcome, AppError> {
         state.save()?;
     }
     let dav = webdav::WebDav::new(&url, &config.account, &password);
-    let mut remote = remote::Remote::new(dav, passphrase, salt);
+    let mut remote = remote::Remote::new(dav, passphrase.clone(), salt);
+    // 首次建立 vault(遠端完全沒有任何檔案): 口令將成為唯一口令, 日後無法更換。
+    // 這裡在任何寫入之前把關; 遠端已有資料時改用 verify_passphrase 驗證。
+    if remote.list()?.is_empty() {
+        match passphrase_source {
+            config::SecretSource::Tty => {
+                let again = config::confirm_passphrase()?;
+                if *again != *passphrase {
+                    return Err(crate::error::crypto_err(
+                        "sync",
+                        "passphrases do not match; nothing was written",
+                    ));
+                }
+            }
+            config::SecretSource::Env => {
+                eprintln!(
+                    ">_: warning: this first sync creates the remote vault with the passphrase from ${}; it becomes the only passphrase and cannot be changed later. If it is mistyped, delete the remote 'tokrs/' directory and start over",
+                    config::SYNC_PASSPHRASE_ENV
+                );
+            }
+        }
+    }
     let local = apps::collect(&AppKind::ALL, None)?;
     let device_name = config
         .device_name

@@ -429,7 +429,7 @@ impl Replay {
             let key = skeleton
                 .request_id
                 .unwrap_or_else(|| format!("{stem}:{idx}"));
-            candidates.entry(key).or_insert_with(|| {
+            candidates.entry(key.clone()).or_insert_with(|| {
                 UsageEntry::new(
                     AppKind::Copilot,
                     model,
@@ -441,6 +441,7 @@ impl Replay {
                     0,
                     None,
                 )
+                .with_entry_id(key)
             });
         }
         candidates

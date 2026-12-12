@@ -141,7 +141,8 @@ fn parse_assistant_line(
         cache_read,
         cache_creation,
         None,
-    );
+    )
+    .with_entry_id(msg_id.to_string());
     let candidate = Candidate {
         has_stop_reason: load::str_get(message, &["stop_reason"]).is_some(),
         entry,

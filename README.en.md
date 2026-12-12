@@ -261,17 +261,35 @@ tokrs sync rename <n>   # rename this device (applied on the next sync)
 tokrs --merged          # local + cached usage from other devices
 ```
 
+### Upgrade and migration
+
+The cross-device dedup key is now based on the upstream stable message id (falling back to the content key only when there is no id). Keys of records written by older versions cannot be recognized, so after upgrading you must clear the remote and the local cache and rebuild:
+
+1. Delete the whole remote `tokrs/` directory;
+2. Delete local `~/.local/state/tokrs/sync/state.json` and `~/.cache/tokrs/sync/`;
+3. Run `tokrs sync` once on each device.
+
+Without this, old and new records coexist and `--merged` counts them twice.
+
 ### Privacy and security
 
 - Every remote file is ChaCha20-Poly1305 ciphertext; the key is derived from the passphrase with Argon2id.
-- Only app, model, timestamp and token counters are synced. No prompts, paths or session ids (the dedup key is a stable hash, not a cryptographic one).
+- Only app, model, timestamp and token counters are synced. No prompts, paths or session ids. The dedup key is primarily the upstream stable message id (hashed together with the app), falling back to a content key (a stable hash, not a cryptographic one) when no id exists.
 - Each device writes only its own directory, so there is no shared mutable file and no sync conflict.
 - The server still sees metadata: device count, which dates have activity, file sizes.
 - Device ids must be unique: do not copy `state.json` to another machine. Changing the passphrase is not supported (old files become unreadable), and there is no complete rollback protection against a malicious server.
-- Codex entries carry no session id, so content-key dedup still has a very small collision chance.
+- The first sync that creates the vault fixes the passphrase: it becomes the only passphrase and cannot be changed later. TTY input is asked a second time for confirmation; when the passphrase comes from the environment a warning is printed. If it was mistyped, delete the remote `tokrs/` and start over.
 - Day files are append-only: cleaning up local logs never erases remote history.
 - Decrypted remote records are cached under `~/.cache/tokrs/sync/` so `--merged` does not need the passphrase every time; like the original local logs, that cache is plaintext.
 - A wrong passphrase aborts before any write, so it cannot create a split device namespace.
+
+### Merge trade-offs
+
+- **Per-field max**: records sharing a key keep the maximum of each field. When a parser fix *lowers* a value, the old remote value is kept (it may overestimate) until you rebuild with the migration steps above; in exchange, parser changes no longer double count.
+- **Day attribution**: a record stays in the UTC day file it was first written to; a corrected timestamp for the same key does not move it (`ts` keeps the first value).
+- **Codex positional key**: Codex has no per-event id, so it uses "thread + in-file event index + timestamp". If fork-prefix filtering changes and shifts indices, that file duplicates once (visible, never a silent wrong merge).
+- **Kimi**: two calls from the same agent in the same millisecond merge into one (practically impossible).
+- **Records without an id**: still use the content key; the collision chance is very small but non-zero.
 
 ## Supported Data Sources
 

@@ -156,7 +156,7 @@ fn parse_entry(
         None => format!("hash:{}", value_hash(entry)),
     };
     Some((
-        key,
+        key.clone(),
         UsageEntry::new(
             AppKind::Dsh,
             model,
@@ -167,7 +167,8 @@ fn parse_entry(
             cache_read,
             cache_write,
             None,
-        ),
+        )
+        .with_entry_id(key),
     ))
 }
 

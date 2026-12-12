@@ -116,9 +116,11 @@ fn parse_updates(file: &Path, progress: &Progress) -> HashMap<String, UsageEntry
             }
             // grok 的 inputTokens 含 cachedRead, 归一为 fresh input
             let input = fresh_input(input, cached, 0);
-            // 去重键保留原始 bucket 名(不同 bucket 是独立用量), 落表值统一归一化
+            // 去重键保留原始 bucket 名(不同 bucket 是独立用量), 落表值统一归一化;
+            // 同一字串也是跨装置去重键的上游 id(原始 bucket 名, 不用归一后的 model)
+            let key = format!("{session_id}:{turn_key}:{model}");
             candidates.insert(
-                format!("{session_id}:{turn_key}:{model}"),
+                key.clone(),
                 UsageEntry::new(
                     AppKind::Grok,
                     normalize_model(model),
@@ -129,7 +131,8 @@ fn parse_updates(file: &Path, progress: &Progress) -> HashMap<String, UsageEntry
                     cached,
                     0,
                     self_cost,
-                ),
+                )
+                .with_entry_id(key),
             );
         }
         true

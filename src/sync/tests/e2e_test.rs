@@ -321,6 +321,32 @@ fn overlapping_records_count_once() {
 }
 
 #[test]
+fn parser_change_does_not_double_count() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+
+    let first = entry(1_000_000_000).with_entry_id("message-1");
+    alpha.sync(vec![first], "alpha");
+    // parser 改版: 同一則訊息得出不同 model 與 token, 但上游穩定 id 不變
+    let second = UsageEntry::new(
+        AppKind::Claude,
+        "claude-opus-4".to_string(),
+        Some("session-1".to_string()),
+        TS,
+        2_000_000_000,
+        20,
+        0,
+        0,
+        None,
+    )
+    .with_entry_id("message-1");
+    alpha.sync(vec![second], "alpha");
+
+    // 同一鍵逐欄 max 合併: 只算一次, 不會新舊兩筆相加
+    assert_eq!(merged_input_tokens(&alpha), 2_000_000_000);
+}
+
+#[test]
 fn remote_history_survives_local_log_cleanup() {
     let shared = Arc::new(Mutex::new(FakeDav::default()));
     let mut alpha = device(&shared, "device-alpha");

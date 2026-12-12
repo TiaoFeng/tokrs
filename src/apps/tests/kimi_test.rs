@@ -82,6 +82,8 @@ fn test_face_value_ingest_and_field_mapping() {
     assert_eq!(e.cache_read_tokens, 19200);
     assert_eq!(e.cache_creation_tokens, 0);
     assert_eq!(e.created_at, 1_787_984_194);
+    // 跨装置去重 id: agent + 毫秒原值(不含 model/用量)
+    assert_eq!(e.entry_id.as_deref(), Some("main:1787984194054"));
     assert!(e.self_cost_usd.is_none());
     fs::remove_dir_all(&base).ok();
 }
