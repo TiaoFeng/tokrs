@@ -473,6 +473,25 @@ fn listed_file_missing_on_get_is_not_marked_synced() {
 }
 
 #[test]
+fn out_of_range_local_records_are_not_pushed() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+
+    // 未來時間戳(時鐘偏差)的紀錄會被 validate 拒絕, 不可上傳
+    let outcome = alpha.sync(vec![entry_at(NOW + 30 * 86_400, 1_000_000_000)], "alpha");
+
+    assert_eq!(outcome.pushed, 0);
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .all(|path| !path.contains("usage-"))
+    );
+}
+
+#[test]
 fn skipped_push_is_counted_as_failed() {
     let shared = Arc::new(Mutex::new(FakeDav::default()));
     let mut alpha = device(&shared, "device-alpha");

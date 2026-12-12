@@ -244,14 +244,21 @@ fn sync_with(
     let mut failed = 0;
 
     let mut by_day: BTreeMap<NaiveDate, Vec<SyncRecord>> = BTreeMap::new();
+    let mut skipped = 0usize;
     for entry in &local {
         let record = SyncRecord::from_entry(entry);
         if record.validate(now).is_err() {
+            skipped += 1;
             continue;
         }
         if let Some(day) = utc_day(record.ts) {
             by_day.entry(day).or_default().push(record);
         }
+    }
+    if skipped > 0 {
+        eprintln!(
+            ">_: skipped {skipped} local record(s) outside the valid range (check the clock)"
+        );
     }
 
     let push_total = by_day.len();
@@ -274,8 +281,16 @@ fn sync_with(
                     );
                     break 'day;
                 }
-                let Some(existing) =
-                    existing_day(cache, remote, state, &devices, &device, day, &key)?
+                let Some(existing) = existing_day(
+                    cache,
+                    remote,
+                    state,
+                    &devices,
+                    &device,
+                    day,
+                    &key,
+                    push_progress.as_ref(),
+                )?
                 else {
                     // 遠端有檔案但拉不下來: 寧可跳過, 也不能用本機內容覆蓋歷史
                     sync_warn(
@@ -428,6 +443,7 @@ fn verify_passphrase(
 ///
 /// 回傳 `None` 代表遠端有這個檔案但讀不到: 呼叫端必須跳過, 不可視為空集合,
 /// 否則會用本機內容重寫並抹掉其他歷史。
+#[allow(clippy::too_many_arguments)]
 fn existing_day(
     cache: &state::Cache,
     remote: &mut remote::Remote,
@@ -436,12 +452,16 @@ fn existing_day(
     device: &str,
     day: NaiveDate,
     key: &str,
+    progress: Option<&Progress>,
 ) -> Result<Option<Vec<SyncRecord>>, AppError> {
     match cache.read_day(device, day) {
         Ok(Some(records)) => return Ok(Some(records)),
         Ok(None) => {}
         Err(err) => {
-            eprintln!(">_: discarding corrupted cache for '{key}': {err}");
+            sync_warn(
+                progress,
+                &format!(">_: discarding corrupted cache for '{key}': {err}"),
+            );
             let path = cache.day_path(device, day);
             let _ = std::fs::remove_file(path);
         }
@@ -461,11 +481,14 @@ fn existing_day(
             }
             // 清單說有、GET 卻 404: 不可當成空檔案, 否則會覆蓋遠端歷史
             Ok(None) => {
-                eprintln!(">_: listed file '{key}' is missing; skipping push");
+                sync_warn(
+                    progress,
+                    &format!(">_: listed file '{key}' is missing; skipping push"),
+                );
                 Ok(None)
             }
             Err(err) => {
-                eprintln!(">_: failed to pull '{key}': {err}");
+                sync_warn(progress, &format!(">_: failed to pull '{key}': {err}"));
                 Ok(None)
             }
         },
