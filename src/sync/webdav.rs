@@ -485,10 +485,9 @@ pub fn strong_etag(raw: &str) -> Option<String> {
 ///
 /// Depth: 1 只回直接子項; 巢狀路徑(或無法對上查詢路徑的完整 URL)一律忽略。
 ///
-/// 以「/查詢路徑/」從尾端定位: base URL 本身可能含有與查詢集合相同的目錄名
+/// 以「/查詢路徑」從尾端定位: base URL 本身可能含有與查詢集合相同的目錄名
 /// (例如根位址是 `.../tokrs/`, 查詢 `tokrs/` 時 href 會出現兩次), 只有最末
-/// 一次出現才是本次查詢的位置。若誤取第一個, 所有裝置都會被當成巢狀路徑而
-/// 靜默消失。
+/// 一次出現才是本次查詢的位置。餘項為空即代表查詢集合本身。
 fn relative_name(href: &str, path: &str) -> Option<String> {
     let decoded = percent_decode(href);
     let trimmed = decoded.trim_end_matches('/');
@@ -496,15 +495,18 @@ fn relative_name(href: &str, path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
-    let with_slash = format!("/{path}/");
-    let rest = if let Some(pos) = trimmed.rfind(&with_slash) {
-        &trimmed[pos + with_slash.len()..]
-    } else if let Some(pos) = trimmed.rfind(&format!("/{path}")) {
-        // 結尾沒有斜線: 通常是查詢集合本身(沒有子項)
-        &trimmed[pos + path.len() + 1..]
-    } else {
+    let marker = format!("/{path}");
+    let rest = match trimmed.rfind(&marker) {
+        Some(pos) => {
+            let rest = &trimmed[pos + marker.len()..];
+            // 邊界: 之後必須是結尾或 '/', 避免把 tokrs-old 誤認成 tokrs 的子項
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+            rest
+        }
         // 相對 href(不含查詢路徑): 把整個值當成相對名稱
-        trimmed
+        None => trimmed,
     };
     let rest = rest.trim_matches('/');
     if rest.is_empty() || rest.contains('/') {
