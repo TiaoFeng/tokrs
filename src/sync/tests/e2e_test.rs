@@ -473,6 +473,33 @@ fn listed_file_missing_on_get_is_not_marked_synced() {
 }
 
 #[test]
+fn skipped_push_is_counted_as_failed() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    // 讓遠端檔案看起來有變更, 但 GET 一律 404:
+    // 本輪拉不到, 推送必須跳過且計為失敗。
+    let path = {
+        let dav = shared.lock().unwrap();
+        dav.files
+            .keys()
+            .find(|path| path.contains("usage-"))
+            .cloned()
+            .unwrap()
+    };
+    {
+        let mut dav = shared.lock().unwrap();
+        dav.etags.insert(path.clone(), "changed".to_string());
+        dav.hidden.insert(path);
+    }
+
+    let outcome = alpha.sync(vec![entry(2_000_000_000)], "alpha");
+    assert_eq!(outcome.failed, 1);
+    assert_eq!(outcome.pushed, 0);
+}
+
+#[test]
 fn missing_listed_file_does_not_bypass_passphrase_check() {
     let shared = Arc::new(Mutex::new(FakeDav::default()));
     let mut alpha = device(&shared, "device-alpha");

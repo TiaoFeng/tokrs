@@ -263,7 +263,9 @@ fn sync_with(
             'day: {
                 let key = state::day_key(&device, day);
                 if unavailable.contains(&key) {
-                    // 本輪拉取失敗: 快取可能落後於遠端, 寧可下次再推也不可覆蓋
+                    // 本輪拉取失敗: 快取可能落後於遠端, 寧可下次再推也不可覆蓋。
+                    // 仍計為失敗, 否則退出碼會回報成功。
+                    failed += 1;
                     sync_warn(
                         push_progress.as_ref(),
                         &format!(
