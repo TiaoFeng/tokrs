@@ -218,32 +218,115 @@ pub struct MergedEntry {
     pub entry: UsageEntry,
 }
 
+/// 同鍵用量條目的逐欄合併(與輸入順序無關)
+///
+/// token 四欄與成本取 max; model 較長者勝, 同長度取字典序較小者;
+/// 時間戳取 max。同一鍵在不同裝置上因此收斂到相同結果。
+fn merge_entry(a: UsageEntry, b: UsageEntry) -> UsageEntry {
+    let model = match a.model.len().cmp(&b.model.len()) {
+        std::cmp::Ordering::Greater => a.model,
+        std::cmp::Ordering::Less => b.model,
+        std::cmp::Ordering::Equal => a.model.min(b.model),
+    };
+    UsageEntry {
+        // 去重鍵含 app, 同鍵必然同 app
+        app: a.app,
+        model,
+        // session id 不在同步資料中; 取 max 只為了結果與順序無關
+        session_id: a.session_id.max(b.session_id),
+        created_at: a.created_at.max(b.created_at),
+        input_tokens: a.input_tokens.max(b.input_tokens),
+        output_tokens: a.output_tokens.max(b.output_tokens),
+        cache_read_tokens: a.cache_read_tokens.max(b.cache_read_tokens),
+        cache_creation_tokens: a.cache_creation_tokens.max(b.cache_creation_tokens),
+        entry_id: a.entry_id.max(b.entry_id),
+        self_cost_usd: max_option(a.self_cost_usd, b.self_cost_usd),
+        cost_usd: max_option(a.cost_usd, b.cost_usd),
+    }
+}
+
+/// `Option<f64>` 的 max(None 視為缺席, 不參與比較)
+fn max_option(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 /// 本機條目與遠端紀錄的去重聯集
 ///
-/// 遠端紀錄若與本機同鍵, 歸本機(不重複計入其他裝置)。
+/// 同鍵的多個來源逐欄合併(見 [`merge_entry`]), 合併結果與裝置/檔案順序無關:
+/// 每台裝置的本機值在推送時已併入自己的遠端日檔, 兩邊的快取又都含對方的
+/// 日檔, 因此 `max(本機, R_A, R_B)` 在兩台上收斂到同一個值。
+/// 歸屬: 有本機條目即 `None`, 否則取裝置 id 字典序最小者。
 pub fn merge_with_local(
     local: Vec<UsageEntry>,
     remote: Vec<(String, SyncRecord)>,
     names: &BTreeMap<String, String>,
 ) -> Vec<MergedEntry> {
-    let mut merged: BTreeMap<String, MergedEntry> = BTreeMap::new();
+    /// 合併中的條目與來源裝置 id(None = 本機)
+    struct Accumulated {
+        device: Option<String>,
+        entry: UsageEntry,
+    }
+
+    let mut merged: BTreeMap<String, Accumulated> = BTreeMap::new();
     for entry in local {
         let key = sync_key(&entry);
-        merged.entry(key).or_insert(MergedEntry {
-            device: None,
-            entry,
-        });
+        match merged.get_mut(&key) {
+            Some(previous) => {
+                previous.device = None;
+                previous.entry = merge_entry(previous.entry.clone(), entry);
+            }
+            None => {
+                merged.insert(
+                    key,
+                    Accumulated {
+                        device: None,
+                        entry,
+                    },
+                );
+            }
+        }
     }
     for (device, record) in remote {
         let Some(entry) = record.to_entry() else {
             continue;
         };
-        merged.entry(record.key.clone()).or_insert(MergedEntry {
-            device: Some(device_label(names, &device)),
-            entry,
-        });
+        let key = record.key.clone();
+        match merged.get_mut(&key) {
+            Some(previous) => {
+                previous.entry = merge_entry(previous.entry.clone(), entry);
+                // 本機條目已在場時保持 None; 否則取最小的裝置 id
+                if let Some(current) = previous.device.as_deref()
+                    && device.as_str() < current
+                {
+                    previous.device = Some(device);
+                }
+            }
+            None => {
+                merged.insert(
+                    key,
+                    Accumulated {
+                        device: Some(device),
+                        entry,
+                    },
+                );
+            }
+        }
     }
-    merged.into_values().collect()
+    merged
+        .into_values()
+        .map(|accumulated| MergedEntry {
+            device: accumulated
+                .device
+                .as_deref()
+                .map(|device| device_label(names, device)),
+            entry: accumulated.entry,
+        })
+        .collect()
 }
 
 /// 裝置顯示名: 優先顯示名, 否則短 id
