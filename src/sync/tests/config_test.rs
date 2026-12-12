@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::*;
 
 #[test]
@@ -25,6 +27,100 @@ fn invalid_urls_are_rejected() {
     assert!(normalize_url("", false).is_err());
     assert!(normalize_url("ftp://example.com/", false).is_err());
     assert!(normalize_url("dav.example.com", false).is_err());
+}
+
+/// 測試用暫存目錄, 離開作用域時刪除
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("tokrs-config-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn options() -> InitOptions {
+    InitOptions {
+        url: Some("https://dav.example.com/dav".to_string()),
+        account: Some("user@example.com".to_string()),
+        device_name: Some("laptop".to_string()),
+        insecure: false,
+        force: false,
+    }
+}
+
+#[test]
+fn init_writes_config() {
+    let temp = TempDir::new("init");
+    let path = temp.path.join("tokrs").join("sync.json");
+    let created = init_at(&path, options(), false).unwrap();
+    assert_eq!(created.as_deref(), Some(path.as_path()));
+
+    let config: SyncConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(config.url, "https://dav.example.com/dav/");
+    assert_eq!(config.account, "user@example.com");
+    assert_eq!(config.device_name.as_deref(), Some("laptop"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn init_refuses_overwrite_without_force_in_non_tty() {
+    let temp = TempDir::new("overwrite");
+    let path = temp.path.join("sync.json");
+    init_at(&path, options(), false).unwrap();
+
+    let mut changed = options();
+    changed.url = Some("https://other.example.com/".to_string());
+    assert!(init_at(&path, changed.clone(), false).is_err());
+
+    changed.force = true;
+    assert!(init_at(&path, changed, false).unwrap().is_some());
+    let config: SyncConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(config.url, "https://other.example.com/");
+}
+
+#[test]
+fn init_requires_values_in_non_tty() {
+    let temp = TempDir::new("missing");
+    let path = temp.path.join("sync.json");
+    let mut missing_url = options();
+    missing_url.url = None;
+    assert!(init_at(&path, missing_url, false).is_err());
+
+    let mut missing_account = options();
+    missing_account.account = None;
+    assert!(init_at(&path, missing_account, false).is_err());
+
+    let mut empty_account = options();
+    empty_account.account = Some("   ".to_string());
+    assert!(init_at(&path, empty_account, false).is_err());
+}
+
+#[test]
+fn init_rejects_plain_http_unless_insecure() {
+    let temp = TempDir::new("http");
+    let path = temp.path.join("sync.json");
+    let mut insecure_url = options();
+    insecure_url.url = Some("http://dav.example.com/".to_string());
+    assert!(init_at(&path, insecure_url.clone(), false).is_err());
+
+    insecure_url.insecure = true;
+    assert!(init_at(&path, insecure_url, false).unwrap().is_some());
 }
 
 #[test]

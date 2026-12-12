@@ -53,7 +53,17 @@ impl SyncConfig {
     /// 讀取設定; 檔案不存在或格式錯誤時回報含路徑的錯誤
     pub fn load() -> Result<Self, AppError> {
         let path = config_path()?;
-        let bytes = std::fs::read(&path).map_err(|err| io_err("read sync config", &path, err))?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(webdav_err(
+                    "load sync config",
+                    path.display().to_string(),
+                    "sync is not configured; run 'tokrs sync init' first",
+                ));
+            }
+            Err(err) => return Err(io_err("read sync config", &path, err)),
+        };
         let config: SyncConfig =
             serde_json::from_slice(&bytes).map_err(|err| crate::error::json_err(&path, err))?;
         Ok(config)
@@ -61,7 +71,11 @@ impl SyncConfig {
 
     /// 原子寫入設定(0600)
     pub fn save(&self) -> Result<(), AppError> {
-        let path = config_path()?;
+        self.save_to(&config_path()?)
+    }
+
+    /// 寫入指定路徑(測試用)
+    fn save_to(&self, path: &Path) -> Result<(), AppError> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
             webdav_err(
                 "serialize sync config",
@@ -69,7 +83,7 @@ impl SyncConfig {
                 err.to_string(),
             )
         })?;
-        super::state::write_private_atomic(&path, &bytes)
+        super::state::write_private_atomic(path, &bytes)
     }
 }
 
@@ -249,6 +263,151 @@ impl Drop for EchoGuard {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
         }
     }
+}
+
+/// 預設裝置顯示名
+pub fn default_device_name() -> String {
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(name) = std::env::var(var)
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_string();
+        }
+    }
+    "tokrs".to_string()
+}
+
+/// `tokrs sync init` 的輸入; 缺省欄位在 TTY 上互動提示
+#[derive(Debug, Clone, Default)]
+pub struct InitOptions {
+    pub url: Option<String>,
+    pub account: Option<String>,
+    pub device_name: Option<String>,
+    /// 允許非 localhost 的明文 HTTP URL
+    pub insecure: bool,
+    /// 不詢問即覆寫既有設定
+    pub force: bool,
+}
+
+/// 建立 `sync.json`; 回傳 `None` 代表使用者放棄覆寫
+pub fn init(options: InitOptions) -> Result<Option<PathBuf>, AppError> {
+    let path = config_path()?;
+    init_at(&path, options, std::io::stdin().is_terminal())
+}
+
+/// 可注入路徑與互動性的初始化本體
+fn init_at(
+    path: &Path,
+    options: InitOptions,
+    interactive: bool,
+) -> Result<Option<PathBuf>, AppError> {
+    if path.exists() {
+        let overwrite = if options.force {
+            true
+        } else if interactive {
+            confirm(&format!("{} exists; overwrite? [y/N] ", path.display()))?
+        } else {
+            return Err(webdav_err(
+                "create sync config",
+                path.display().to_string(),
+                "file already exists; pass --force to overwrite",
+            ));
+        };
+        if !overwrite {
+            return Ok(None);
+        }
+    }
+
+    let url = match options.url {
+        Some(url) => url,
+        None if interactive => prompt_required("WebDAV URL: ")?,
+        None => return Err(missing_flag("--url")),
+    };
+    let url = normalize_url(&url, options.insecure)?;
+
+    let account = match options.account {
+        Some(account) => non_empty(account, "--account")?,
+        None if interactive => prompt_required("WebDAV account: ")?,
+        None => return Err(missing_flag("--account")),
+    };
+
+    let device_name = match options.device_name {
+        Some(name) => non_empty(name, "--device-name")?,
+        None if interactive => {
+            let default = default_device_name();
+            let input = prompt(&format!("Device name [{default}]: "))?;
+            if input.trim().is_empty() {
+                default
+            } else {
+                input.trim().to_string()
+            }
+        }
+        None => default_device_name(),
+    };
+
+    let config = SyncConfig {
+        version: 1,
+        url,
+        account,
+        device_name: Some(device_name),
+    };
+    config.save_to(path)?;
+    Ok(Some(path.to_path_buf()))
+}
+
+fn missing_flag(flag: &str) -> AppError {
+    webdav_err(
+        "create sync config",
+        "arguments",
+        format!("{flag} is required when stdin is not a terminal"),
+    )
+}
+
+fn non_empty(value: String, flag: &str) -> Result<String, AppError> {
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return Err(webdav_err(
+            "create sync config",
+            flag,
+            "value must not be empty",
+        ));
+    }
+    Ok(value)
+}
+
+/// 印出提示並讀取一行(不含換行)
+fn prompt(label: &str) -> Result<String, AppError> {
+    use std::io::{BufRead, Write};
+    print!("{label}");
+    std::io::stdout()
+        .flush()
+        .map_err(|err| io_err("write prompt", Path::new("<stdout>"), err))?;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|err| io_err("read input", Path::new("<stdin>"), err))?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// 重複提示直到輸入非空
+fn prompt_required(label: &str) -> Result<String, AppError> {
+    loop {
+        let value = prompt(label)?;
+        if !value.trim().is_empty() {
+            return Ok(value.trim().to_string());
+        }
+        eprintln!("value must not be empty");
+    }
+}
+
+/// 是非確認; 非 y/yes 一律視為否
+fn confirm(label: &str) -> Result<bool, AppError> {
+    let answer = prompt(label)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 #[cfg(test)]

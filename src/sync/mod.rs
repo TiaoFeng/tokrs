@@ -61,7 +61,7 @@ pub fn run(insecure: bool) -> Result<SyncOutcome, AppError> {
     let device_name = config
         .device_name
         .clone()
-        .unwrap_or_else(default_device_name);
+        .unwrap_or_else(config::default_device_name);
     let now = state::now_epoch();
     let outcome = sync_with(&mut remote, &mut state, &cache, local, &device_name, now)?;
     state.last_sync = Some(now);
@@ -358,18 +358,6 @@ fn pull_into_cache(
 /// 時間戳所屬的 UTC 日(遠端檔案切分維度)
 fn utc_day(ts: i64) -> Option<NaiveDate> {
     chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.date_naive())
-}
-
-/// 預設裝置顯示名
-fn default_device_name() -> String {
-    for var in ["HOSTNAME", "COMPUTERNAME"] {
-        if let Ok(name) = std::env::var(var)
-            && !name.trim().is_empty()
-        {
-            return name.trim().to_string();
-        }
-    }
-    "tokrs".to_string()
 }
 
 /// 遠端紀錄與裝置顯示名
