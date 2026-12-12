@@ -157,6 +157,10 @@ fn is_local_host(lower: &str) -> bool {
         return false;
     };
     let host_port = rest.split('/').next().unwrap_or("");
+    // userinfo(`user:pass@host`)之後的主機才是實際連線目標; 含 `@` 一律不視為本機
+    if host_port.contains('@') {
+        return false;
+    }
     let host = if host_port.starts_with('[') {
         // IPv6 字面量: [::1] 或 [::1]:8080
         host_port
