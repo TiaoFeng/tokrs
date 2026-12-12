@@ -110,6 +110,59 @@ fn overlapping_remote_records_are_attributed_to_local() {
 }
 
 #[test]
+fn same_key_merges_by_max_regardless_of_order() {
+    // 同一上游 id 在兩台裝置上解析出不同欄位: 合併必須與順序無關
+    let local = entry("model-a", 100, 10, 5).with_entry_id("msg-1");
+    let other = entry("model-b-longer", 200, 20, 8).with_entry_id("msg-1");
+    let names = BTreeMap::new();
+
+    let forward = merge_with_local(
+        vec![local.clone()],
+        vec![("dev-a".to_string(), record(&other))],
+        &names,
+    );
+    let backward = merge_with_local(
+        vec![other.clone()],
+        vec![("dev-a".to_string(), record(&local))],
+        &names,
+    );
+
+    assert_eq!(forward.len(), 1);
+    assert_eq!(backward.len(), 1);
+    assert_eq!(forward[0].entry, backward[0].entry);
+    assert_eq!(forward[0].entry.input_tokens, 20);
+    assert_eq!(forward[0].entry.output_tokens, 8);
+    assert_eq!(forward[0].entry.created_at, 200);
+    assert_eq!(forward[0].entry.model, "model-b-longer");
+}
+
+#[test]
+fn remote_only_attribution_uses_smallest_device_id() {
+    let remote_entry = entry("m", 100, 10, 5);
+    let mut names = BTreeMap::new();
+    names.insert("dev-a".to_string(), "alpha".to_string());
+    names.insert("dev-b".to_string(), "beta".to_string());
+    let forward = merge_with_local(
+        Vec::new(),
+        vec![
+            ("dev-b".to_string(), record(&remote_entry)),
+            ("dev-a".to_string(), record(&remote_entry)),
+        ],
+        &names,
+    );
+    let backward = merge_with_local(
+        Vec::new(),
+        vec![
+            ("dev-a".to_string(), record(&remote_entry)),
+            ("dev-b".to_string(), record(&remote_entry)),
+        ],
+        &names,
+    );
+    assert_eq!(forward[0].device.as_deref(), Some("alpha"));
+    assert_eq!(backward[0].device.as_deref(), Some("alpha"));
+}
+
+#[test]
 fn remote_only_records_are_attributed_to_device() {
     let remote = vec![("dev-a".to_string(), record(&entry("m", 100, 10, 5)))];
     let mut names = BTreeMap::new();
