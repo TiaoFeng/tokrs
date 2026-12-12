@@ -14,10 +14,22 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use super::crypto::{self, Salt};
-use super::merge::SyncRecord;
+use super::merge::{SyncRecord, fnv1a};
 use crate::error::{AppError, io_err, webdav_err};
 
 const STATE_VERSION: u32 = 1;
+
+/// 快取檔尾摘要標記的欄位名
+const CACHE_DIGEST_FIELD: &str = "tokrs-cache-digest";
+
+/// 快取檔尾的摘要標記
+///
+/// 只防意外截斷/損壞, 不對抗能改寫快取目錄的攻擊者(那本來就有本機權限)。
+#[derive(Deserialize)]
+struct CacheDigest {
+    #[serde(rename = "tokrs-cache-digest")]
+    digest: String,
+}
 
 /// 遠端檔案上次看到的版本資訊
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +178,8 @@ impl Cache {
     }
 
     /// 寫入單日快取(原子替換)
+    ///
+    /// 檔尾附加內容摘要: 讀取時可偵測截斷或損壞, 而不是默默少算。
     pub fn write_day(
         &self,
         device: &str,
@@ -184,10 +198,14 @@ impl Cache {
             })?;
             bytes.push(b'\n');
         }
+        let digest = fnv1a(&bytes);
+        bytes.extend_from_slice(
+            format!("{{\"{CACHE_DIGEST_FIELD}\":\"{digest:016x}\"}}\n").as_bytes(),
+        );
         write_private_atomic(&path, &bytes)
     }
 
-    /// 讀取單日快取; 檔案不存在回 `None`
+    /// 讀取單日快取; 檔案不存在回 `None`, 內容無效(含舊格式)回錯誤
     pub fn read_day(
         &self,
         device: &str,
@@ -199,8 +217,9 @@ impl Cache {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(io_err("read cache", &path, err)),
         };
+        let body = verified_cache_body(&path, &bytes)?;
         let mut records = Vec::new();
-        for line in bytes.split(|byte| *byte == b'\n') {
+        for line in body.split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
             }
@@ -297,6 +316,44 @@ impl Cache {
         }
         Ok(())
     }
+}
+
+/// 驗證快取檔尾摘要, 回傳不含摘要標記的內容
+///
+/// 舊格式(沒有標記)或任何截斷/損壞都回錯誤: 呼叫端會丟棄並重新下載,
+/// 因此升級後第一次同步會自動完成一次性遷移。
+fn verified_cache_body<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a [u8], AppError> {
+    let last_newline = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .ok_or_else(|| {
+            webdav_err(
+                "read cache",
+                path.display().to_string(),
+                "missing cache digest; the file will be re-downloaded",
+            )
+        })?;
+    let digest_start = bytes[..last_newline]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |position| position + 1);
+    let body = &bytes[..digest_start];
+    let digest: CacheDigest =
+        serde_json::from_slice(&bytes[digest_start..last_newline]).map_err(|_| {
+            webdav_err(
+                "read cache",
+                path.display().to_string(),
+                "invalid cache digest; the file will be re-downloaded",
+            )
+        })?;
+    if digest.digest != format!("{:016x}", fnv1a(body)) {
+        return Err(webdav_err(
+            "read cache",
+            path.display().to_string(),
+            "cache digest mismatch; the file will be re-downloaded",
+        ));
+    }
+    Ok(body)
 }
 
 /// 原子寫入私有檔案(0600): 同目錄暫存檔 + rename
