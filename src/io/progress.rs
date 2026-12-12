@@ -1,6 +1,7 @@
 //! 扫描进度条(stderr, 仅 TTY 生效)
 //!
-//! 句柄式进度(Arc<Mutex<>> 内核, 可 Clone 跨线程共享): 字节驱动 + 文件计数;
+//! 句柄式进度(Arc<Mutex<>> 内核, 可 Clone 跨线程共享): 字节驱动 + 文件计数,
+//! 或纯项目数驱动(同步等没有字节总量的场景);
 //! 并行扫描下显示"N/M files"与 err 计数(单文件名展示在并行下语义不成立,
 //! 出错文件的路径由各解析器的警告行逐行输出, 不会被 \r 重绘覆盖);
 //! stdout 零污染(--json/管道不受影响), stderr 非 TTY 时所有渲染自动静默
@@ -16,8 +17,18 @@ const BAR_WIDTH: usize = 40;
 /// 整行最大渲染宽度(超出截断, 右侧补空格擦除残留)
 const LINE_WIDTH: usize = 100;
 
+/// 进度的计量单位
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    /// 字节 + 文件数(扫描)
+    Bytes,
+    /// 纯项目数(同步)
+    Items,
+}
+
 /// 进度内核状态(锁内持有)
 struct Inner {
+    unit: Unit,
     total: u64,
     done: u64,
     files_total: usize,
@@ -38,11 +49,21 @@ pub struct Progress {
 impl Progress {
     /// 创建进度(total_bytes 为本 app 待扫描总字节, files_total 为文件总数)
     pub fn start(label: &'static str, total_bytes: u64, files_total: usize) -> Self {
+        Self::with_unit(label, total_bytes, files_total, Unit::Bytes)
+    }
+
+    /// 创建以项目数驱动的进度(没有字节总量的场景, 如同步)
+    pub fn start_items(label: &'static str, items_total: usize) -> Self {
+        Self::with_unit(label, items_total as u64, items_total, Unit::Items)
+    }
+
+    fn with_unit(label: &'static str, total: u64, files_total: usize, unit: Unit) -> Self {
         Self {
             label,
             tty: stderr().is_terminal(),
             inner: Arc::new(Mutex::new(Inner {
-                total: total_bytes,
+                unit,
+                total,
                 done: 0,
                 files_total,
                 files_done: 0,
@@ -87,6 +108,31 @@ impl Progress {
     /// 记一次文件级错误(进度条显示 err 计数; 文件名由警告行输出)
     pub fn note_error(&self) {
         self.inner.lock().expect("progress mutex poisoned").errors += 1;
+        self.draw();
+    }
+
+    /// 完成一个项目(项目模式: 计数 + 重绘一次)
+    pub fn item_done(&self) {
+        {
+            let mut inner = self.inner.lock().expect("progress mutex poisoned");
+            inner.done += 1;
+            inner.files_done += 1;
+        }
+        self.draw();
+    }
+
+    /// 在进度条进行中输出警告
+    ///
+    /// TTY 下先擦掉当前行再印警告, 最后重绘进度条; 否则警告会被下一次
+    /// `\r` 重绘覆盖。非 TTY 时与普通 `eprintln!` 相同。
+    pub fn warn(&self, msg: &str) {
+        let finished = self.inner.lock().expect("progress mutex poisoned").finished;
+        if !self.tty || finished {
+            eprintln!("{msg}");
+            return;
+        }
+        eprint!("\r{}\r", " ".repeat(LINE_WIDTH));
+        eprintln!("{msg}");
         self.draw();
     }
 
@@ -136,18 +182,23 @@ impl Progress {
                 ".".repeat(BAR_WIDTH - filled),
             ),
         };
-        let files = format!(" {:>4}/{} files", inner.files_done, inner.files_total);
         let err = if inner.errors > 0 {
             format!(", {} err", inner.errors)
         } else {
             String::new()
         };
-        let msg = format!(
-            "{} [{head}{rest}] {pct:>5.1}% {:>9}/{:<9}{files}{err}",
-            self.label,
-            fmt_bytes(inner.done),
-            fmt_bytes(inner.total),
-        );
+        let counter = match inner.unit {
+            Unit::Bytes => {
+                let files = format!(" {:>4}/{} files", inner.files_done, inner.files_total);
+                format!(
+                    "{:>9}/{:<9}{files}",
+                    fmt_bytes(inner.done),
+                    fmt_bytes(inner.total)
+                )
+            }
+            Unit::Items => format!("{:>5}/{:<5}", inner.done, inner.total),
+        };
+        let msg = format!("{} [{head}{rest}] {pct:>5.1}% {counter}{err}", self.label);
         // 右侧补空格擦除上一帧残留, 整行截断防终端折行
         let msg = truncate(&msg, LINE_WIDTH);
         eprint!("\r{msg:<LINE_WIDTH$}");
@@ -208,6 +259,18 @@ mod tests {
         progress.add(600);
         assert_eq!(progress.done(), 1000);
         progress.file_done();
+        progress.finish();
+        progress.finish();
+    }
+
+    #[test]
+    fn test_progress_items_non_tty() {
+        // 项目模式: 非 TTY 静默但计数保留
+        let progress = Progress::start_items("sync", 3);
+        progress.item_done();
+        progress.item_done();
+        assert_eq!(progress.done(), 2);
+        progress.warn("warning while running");
         progress.finish();
         progress.finish();
     }
