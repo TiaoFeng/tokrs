@@ -302,12 +302,16 @@ impl Cache {
 /// 原子寫入私有檔案(0600): 同目錄暫存檔 + rename
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
+        // 只在這次新建目錄時設 0700, 不改動使用者既有目錄(如 ~/.config/tokrs)的權限
+        let _existed = parent.exists();
         std::fs::create_dir_all(parent).map_err(|err| io_err("create dir", parent, err))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // 目錄權限失敗不致命, 僅影響可讀性
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            if !_existed {
+                // 目錄權限失敗不致命, 僅影響可讀性
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
     }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));

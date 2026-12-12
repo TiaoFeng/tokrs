@@ -79,6 +79,39 @@ fn state_roundtrip_and_idempotent_ids() {
 }
 
 #[test]
+fn existing_parent_permissions_are_preserved() {
+    let temp = TempDir::new("perms");
+    let dir = temp.path.join("existing");
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_private_atomic(&dir.join("file.json"), b"data").unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+    #[cfg(not(unix))]
+    write_private_atomic(&dir.join("file.json"), b"data").unwrap();
+}
+
+#[test]
+fn new_directories_are_private() {
+    let temp = TempDir::new("newdir");
+    let path = temp.path.join("a").join("b").join("file.json");
+    write_private_atomic(&path, b"x").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
+#[test]
 fn atomic_write_replaces_content() {
     let temp = TempDir::new("atomic");
     let path = temp.path.join("nested").join("file.json");
