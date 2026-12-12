@@ -90,6 +90,14 @@ impl Remote {
             if !entry.is_dir {
                 continue;
             }
+            // 目錄名來自伺服器(不信任輸入), 不可原樣帶進本機路徑或 URL
+            if !valid_device_name(&entry.name) {
+                eprintln!(
+                    ">_: ignoring remote directory with an unexpected name {:?}",
+                    entry.name
+                );
+                continue;
+            }
             let mut files = DeviceFiles {
                 device: entry.name.clone(),
                 ..DeviceFiles::default()
@@ -218,6 +226,19 @@ pub fn device_path(device: &str) -> String {
 /// 日檔案路徑
 pub fn day_path(device: &str, day: NaiveDate) -> String {
     format!("{}{USAGE_PREFIX}{day}{USAGE_SUFFIX}", device_path(device))
+}
+
+/// 遠端裝置目錄名是否合法
+///
+/// 本程式產生的裝置 id 是 base64url(英數、`-`、`_`)。目錄名由伺服器提供,
+/// 屬於不信任輸入: 只接受同一字元集, 避免 `..`(快取路徑上移一層)、`?`/`#`
+/// (注入 URL)或控制字元被帶進後續請求與本機檔案路徑。
+fn valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// 從檔名解析日期

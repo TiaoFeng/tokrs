@@ -366,6 +366,23 @@ fn same_day_second_push_after_pull_merges() {
 }
 
 #[test]
+fn unexpected_device_directory_names_are_ignored() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    // 伺服器可回傳任意目錄名; 非裝置 id 格式者一律忽略
+    shared
+        .lock()
+        .unwrap()
+        .dirs
+        .insert("tokrs/evil dir".to_string());
+    let mut beta = device(&shared, "device-beta");
+    let outcome = beta.sync(Vec::new(), "beta");
+    assert_eq!(outcome.devices, 1);
+}
+
+#[test]
 fn failed_device_meta_upload_is_retried() {
     let shared = Arc::new(Mutex::new(FakeDav::default()));
     let mut alpha = device(&shared, "device-alpha");
