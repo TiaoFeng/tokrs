@@ -282,8 +282,13 @@ fn entry_at(ts: i64, input: u64) -> UsageEntry {
 
 /// 合併某裝置快取中的全部紀錄後, 輸入 token 總數
 fn merged_input_tokens(device: &Device) -> u64 {
+    merged_input_tokens_with_local(device, Vec::new())
+}
+
+/// 合併快取與指定本機條目後的輸入 token 總數(模擬 `--merged`)
+fn merged_input_tokens_with_local(device: &Device, local: Vec<UsageEntry>) -> u64 {
     let cached = device.cache.read_all().unwrap();
-    merge::merge_with_local(Vec::new(), cached, &device.state.devices)
+    merge::merge_with_local(local, cached, &device.state.devices)
         .iter()
         .map(|item| item.entry.input_tokens)
         .sum()
@@ -496,6 +501,108 @@ fn listed_file_missing_on_get_is_not_marked_synced() {
 
     assert!(beta.state.remote.keys().all(|key| !key.contains("usage-")));
     assert!(beta.cache.read_all().unwrap().is_empty());
+}
+
+#[test]
+fn missing_cache_is_refetched_even_when_remote_is_unchanged() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    // 快取被外部刪除, 但 state.remote 仍記著 ETag: 舊行為會跳過下載,
+    // 合併檢視從此少一筆, 直到遠端剛好變更。
+    let day = utc_day(TS).unwrap();
+    std::fs::remove_file(alpha.cache.day_path("device-alpha", day)).unwrap();
+    alpha.sync(Vec::new(), "alpha");
+
+    assert_eq!(merged_input_tokens(&alpha), 1_000_000_000);
+}
+
+#[test]
+fn stale_cache_cannot_overwrite_remote_history() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    let first = entry(1_000_000_000);
+    alpha.sync(vec![first.clone(), entry_at(TS, 2_000_000_000)], "alpha");
+
+    // 模擬快取被外部截斷成只剩第一筆, 而 state.remote 仍與遠端一致。
+    let day = utc_day(TS).unwrap();
+    alpha
+        .cache
+        .write_day(
+            "device-alpha",
+            day,
+            &[merge::SyncRecord::from_entry(&first)],
+        )
+        .unwrap();
+    alpha.sync(vec![entry_at(TS + 1, 3_000_000_000)], "alpha");
+
+    // 推送前必須先取遠端為基準: 遠端獨有的第二筆不可被較舊的快取覆蓋。
+    let mut beta = device(&shared, "device-beta");
+    beta.sync(Vec::new(), "beta");
+    assert_eq!(merged_input_tokens(&beta), 6_000_000_000);
+}
+
+#[test]
+fn missing_device_name_is_refreshed() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    let mut beta = device(&shared, "device-beta");
+    beta.sync(Vec::new(), "beta");
+    assert_eq!(
+        beta.state.devices.get("device-alpha").map(String::as_str),
+        Some("alpha")
+    );
+
+    // 顯示名快取遺失時, 即使 device.enc 沒變也要重抓。
+    beta.state.devices.clear();
+    beta.sync(Vec::new(), "beta");
+    assert_eq!(
+        beta.state.devices.get("device-alpha").map(String::as_str),
+        Some("alpha")
+    );
+}
+
+#[test]
+fn merged_view_is_consistent_across_devices() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    let mut beta = device(&shared, "device-beta");
+    // 同一上游訊息在兩台裝置上解析出不同 token 數
+    let a = entry(100).with_entry_id("msg-1");
+    let b = entry(150).with_entry_id("msg-1");
+
+    alpha.sync(vec![a.clone()], "alpha");
+    beta.sync(vec![b.clone()], "beta");
+    alpha.sync(vec![a.clone()], "alpha");
+    beta.sync(vec![b.clone()], "beta");
+
+    // 兩邊的合併檢視都應收斂到同一鍵的逐欄 max
+    assert_eq!(merged_input_tokens_with_local(&alpha, vec![a]), 150);
+    assert_eq!(merged_input_tokens_with_local(&beta, vec![b]), 150);
+}
+
+#[test]
+fn unreadable_remote_day_is_counted_as_failed() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+    let path = {
+        let dav = shared.lock().unwrap();
+        dav.files
+            .keys()
+            .find(|path| path.contains("usage-"))
+            .cloned()
+            .unwrap()
+    };
+    shared.lock().unwrap().hidden.insert(path);
+
+    // 本機沒有該日的紀錄可推, 但拉取失敗本身也要讓退出碼非零。
+    let mut beta = device(&shared, "device-beta");
+    let outcome = beta.sync(Vec::new(), "beta");
+    assert_eq!(outcome.failed, 1);
 }
 
 #[test]
