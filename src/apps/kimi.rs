@@ -11,7 +11,6 @@
 //! fork/恢复会逐字节复制 wire.jsonl(time/usage 保持)→签名一致天然去重, 防双算;
 //! 真实失败重试的 time 毫秒不同→各自入账, 与官方二次计费一致
 //!
-use serde_json::Value;
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::OsStr,
@@ -19,7 +18,7 @@ use std::{
 };
 
 use crate::{
-    apps::normalize_model,
+    apps::{normalize_model, value_hash},
     error::AppError,
     io::{load, progress::Progress},
     model::{AppKind, UsageEntry},
@@ -114,18 +113,27 @@ fn parse_wire(file: &Path, progress: &Progress) -> HashMap<String, UsageEntry> {
             .get("time")
             .and_then(load::timestamp_to_epoch)
             .unwrap_or_else(load::now_epoch);
-        // 毫秒原值进 dedup 键(转秒会丢失重试区分度); time 缺失时退回秒值, 保守不合并
-        let time_raw = record
-            .get("time")
-            .and_then(Value::as_i64)
-            .unwrap_or(created_at);
+        // 原始时间值: 数字或数字字符串(与 timestamp_to_epoch 的自适应口径一致);
+        // 只用于去重身分, created_at 仍由 timestamp_to_epoch 解析
+        let raw_time = record.get("time").and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
+        });
+        // 毫秒原值进 dedup 键(转秒会丢失重试区分度); 缺失时退回秒值
+        let time_raw = raw_time.unwrap_or(created_at);
         let agent_id = load::str_get(&record, &["agentId"]).unwrap_or("main");
         let key =
             format!("{agent_id}:{time_raw}:{model}:{input}:{output}:{cache_read}:{cache_creation}");
         match candidates.entry(key) {
             Entry::Vacant(vacant) => {
                 // kimi 无自报成本, 待定价表估价; 跨装置去重 id 只取
-                // agent 与毫秒原值(不含 model/用量: parser 改版不换键)
+                // agent 与原始时间值(不含 model/用量: parser 改版不换键);
+                // 完全缺失时用整条原始内容哈希, 重扫稳定且 fork 副本仍去重
+                let entry_id = match raw_time {
+                    Some(ms) => format!("{agent_id}:{ms}"),
+                    None => format!("{agent_id}:untimed:{}", value_hash(&record)),
+                };
                 vacant.insert(
                     UsageEntry::new(
                         AppKind::Kimi,
@@ -138,7 +146,7 @@ fn parse_wire(file: &Path, progress: &Progress) -> HashMap<String, UsageEntry> {
                         cache_creation,
                         None,
                     )
-                    .with_entry_id(format!("{agent_id}:{time_raw}")),
+                    .with_entry_id(entry_id),
                 );
             }
             // 签名一致即同一事件的 fork 副本, 面值定值记录内容相同, 保留先到者

@@ -68,6 +68,9 @@ fn collect_from_with(base: &Path, threads: Option<usize>) -> Result<Vec<UsageEnt
     for (sid, staged) in per_file {
         for (msg_key, mut entry) in staged {
             entry.session_id = Some(sid.clone());
+            // 跨裝置去重 id 與本地去重键一致(含 session): msg.id 跨 session
+            // 重复或内容哈希兜底碰撞时, 不同 session 的消息不会被误合并。
+            entry.entry_id = Some(format!("{sid}:{msg_key}"));
             candidates.insert(format!("{sid}:{msg_key}"), entry);
         }
     }
@@ -196,6 +199,7 @@ fn parse_message(msg: &Value) -> Option<(String, UsageEntry)> {
         .and_then(load::timestamp_to_epoch)
         .unwrap_or_else(load::now_epoch);
     // gemini 无自报成本, 待定价表估价; 思考 token 按输出计费, 并入 output
+    // (entry_id 需要 session id, 由 collect_from_with 在流读完后统一填入)
     let entry = UsageEntry::new(
         AppKind::Gemini,
         model,
@@ -206,8 +210,7 @@ fn parse_message(msg: &Value) -> Option<(String, UsageEntry)> {
         cached,
         0,
         None,
-    )
-    .with_entry_id(msg_key.clone());
+    );
     Some((msg_key, entry))
 }
 

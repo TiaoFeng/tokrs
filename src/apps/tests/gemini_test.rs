@@ -109,7 +109,16 @@ fn test_same_id_across_sessions_not_merged() {
         "session-2.json",
         &session_json("sb", &[gemini_msg("m1", "x", 5, 5, 0, 0)]),
     );
-    assert_eq!(collect_from(&base).unwrap().len(), 2);
+    let entries = collect_from(&base).unwrap();
+    assert_eq!(entries.len(), 2);
+    // 跨装置去重 id 与本地键一致(含 session), --merged 不会误合并
+    let ids: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter_map(|e| e.entry_id.as_deref())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains("sa:m1"));
+    assert!(ids.contains("sb:m1"));
     fs::remove_dir_all(&base).ok();
 }
 
