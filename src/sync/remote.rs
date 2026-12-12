@@ -256,20 +256,43 @@ pub fn state_record(meta: &RemoteMeta) -> super::state::RemoteRecord {
 
 /// 由上傳時的中介資料(可能缺 ETag)補齊版本
 ///
-/// 優先使用強 ETag; 只有弱標籤或沒有 ETag 時退回 `If-Unmodified-Since`;
-/// 兩者都沒有才無條件覆寫。
-pub fn precondition_for(known: Option<&super::state::RemoteRecord>, exists: bool) -> Precondition {
+/// `fresh` 是本輪 `PROPFIND` 看到的值, 優先於上次同步記錄 `known`:
+/// 前置條件應該反映「我剛才看到的版本」, 而不是可能是 `PUT` 回應留下的
+/// 另一種表示。ETag 原樣回送(見 [`super::webdav::strong_etag`]); 只有
+/// 弱標籤或沒有 ETag 時退回 `If-Unmodified-Since`, 兩者都沒有才無條件覆寫。
+pub fn precondition_for(
+    fresh: Option<&RemoteMeta>,
+    known: Option<&super::state::RemoteRecord>,
+    exists: bool,
+) -> Precondition {
     if !exists {
         return Precondition::MustNotExist;
     }
-    let Some(record) = known else {
-        return Precondition::Any;
-    };
-    if let Some(etag) = record.etag.as_deref().and_then(super::webdav::strong_etag) {
+    let etag = fresh
+        .and_then(|meta| meta.etag.as_deref())
+        .or_else(|| known.and_then(|record| record.etag.as_deref()));
+    if let Some(etag) = etag.and_then(super::webdav::strong_etag) {
         return Precondition::Match(etag);
     }
-    match record.last_modified.as_deref() {
+    let last_modified = fresh
+        .and_then(|meta| meta.last_modified.as_deref())
+        .or_else(|| known.and_then(|record| record.last_modified.as_deref()));
+    match last_modified {
         Some(when) => Precondition::UnmodifiedSince(when.to_string()),
         None => Precondition::Any,
     }
 }
+
+/// 前置條件的簡短描述(僅用於警告, 不含任何秘密)
+pub fn precondition_hint(precondition: &Precondition) -> String {
+    match precondition {
+        Precondition::Match(etag) => format!(" (If-Match {etag})"),
+        Precondition::UnmodifiedSince(when) => format!(" (If-Unmodified-Since {when})"),
+        Precondition::MustNotExist => " (If-None-Match *)".to_string(),
+        Precondition::Any => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/remote_test.rs"]
+mod tests;

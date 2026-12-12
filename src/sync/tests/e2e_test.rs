@@ -152,7 +152,8 @@ impl FakeDav {
             return response(412);
         }
         self.counter += 1;
-        let etag = format!("\"{}\"", self.counter);
+        // 刻意模仿不帶引號的非標準伺服器(如堅果雲)
+        let etag = self.counter.to_string();
         self.files.insert(path.to_string(), request.body.clone());
         self.etags.insert(path.to_string(), etag.clone());
         HttpResponse {
