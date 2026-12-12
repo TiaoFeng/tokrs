@@ -20,6 +20,10 @@ fn plain_http_is_rejected_unless_insecure_or_local() {
     assert!(normalize_url("http://dav.example.com/", true).is_ok());
     assert!(normalize_url("http://localhost:8080/dav", false).is_ok());
     assert!(normalize_url("http://127.0.0.1/dav", false).is_ok());
+    // userinfo 會讓實際連線目標變成外部主機, 不可被當成本機
+    assert!(normalize_url("http://127.0.0.1:80@evil.com/", false).is_err());
+    assert!(normalize_url("http://localhost@evil.com/", false).is_err());
+    assert!(normalize_url("http://[::1]@evil.com/", false).is_err());
 }
 
 #[test]
