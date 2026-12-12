@@ -120,7 +120,7 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `--raw` | 表格中以千分位显示 token 数字，不折叠为 K/M/B/T；Requests 列不受影响 |
 | `--price` | 用 `$VISUAL`/`$EDITOR`（按空白切分，不支持引号；缺省时 Unix 依次探测 nano/vim/vi，Windows 用记事本）打开 `pricing.json` 编辑，退出后校验；不统计，其他参数被忽略 |
 | `--threads <N>` | 每 app 并行扫描线程数；缺省 = min(CPU 核数, 16, 文件数)，0 视为缺省，1 = 串行；超过 16 提示后按 16 执行；非法值（负数/非数字）报错终止 |
-| `--merged` | 合并已同步到本机缓存的其他装置用量（先执行 `tokrs sync`），并在报表后附装置小计 |
+| `--merged` | 合并已同步到本机缓存的其他装置用量（先执行 `tokrs sync`），并在报表后附装置小计（最后一行为所有装置合计） |
 | `sync` | WebDAV 同步子命令：`tokrs sync`（先拉后推）、`sync init`（建立设定）、`sync status`、`sync devices`、`sync rename <name>` |
 
 示例：
@@ -227,7 +227,7 @@ mkdir -p ~/.config/tokrs && cp pricing.json ~/.config/tokrs/
 
 ## 多装置同步（WebDAV）
 
-tokrs 可以把各装置的用量纪录同步到一个 WebDAV 目录，`--merged` 报表会同时显示本机与其他装置的小计。服务器上只保存密文，合并在客户端完成。
+tokrs 可以把各装置的用量纪录同步到一个 WebDAV 目录，`--merged` 报表会同时显示本机与其他装置的小计，装置小计表最后一行为所有装置合计。服务器上只保存密文，合并在客户端完成。
 
 ### 设定
 
