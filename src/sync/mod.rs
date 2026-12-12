@@ -25,10 +25,12 @@ use chrono::NaiveDate;
 
 use crate::apps;
 use crate::error::{AppError, io_err, webdav_err};
+use crate::io::progress::Progress;
 use crate::model::{AppKind, UsageEntry};
 use merge::SyncRecord;
 use remote::DeviceMeta;
 use state::SyncState;
+use webdav::RemoteMeta;
 
 /// 一次同步的結果
 #[derive(Debug, Clone, Copy, Default)]
@@ -41,6 +43,42 @@ pub struct SyncOutcome {
     pub failed: usize,
     /// 遠端看到的裝置數
     pub devices: usize,
+}
+
+/// pull 階段的一個工作項
+enum PullWork {
+    /// 某裝置某日的用量檔
+    Day {
+        device: String,
+        day: NaiveDate,
+        meta: RemoteMeta,
+        key: String,
+    },
+    /// 某裝置的中介資料
+    Meta {
+        device: String,
+        meta: RemoteMeta,
+        key: String,
+    },
+}
+
+/// 確保進度條在提前返回(含 `?`)時也收尾
+struct FinishOnDrop<'a>(Option<&'a Progress>);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(progress) = self.0 {
+            progress.finish();
+        }
+    }
+}
+
+/// 有進度條時透過它印警告(避免被重繪覆蓋), 否則直接輸出
+fn sync_warn(progress: Option<&Progress>, message: &str) {
+    match progress {
+        Some(progress) => progress.warn(message),
+        None => eprintln!("{message}"),
+    }
 }
 
 /// 執行一次同步: 先拉後推
@@ -82,53 +120,96 @@ fn sync_with(
 ) -> Result<SyncOutcome, AppError> {
     let device = state.ensure_device_id()?;
     remote.ensure_root()?;
+    crate::io::progress::stderr_note("sync: listing remote files");
     let devices = remote.list()?;
     // 先確認口令能解開遠端資料, 再進行任何寫入
     verify_passphrase(remote, &devices)?;
 
     // ---- pull ----
-    let mut pulled = 0;
+    // 先算出需要下載的檔案, 進度條才有總數
+    let mut work: Vec<PullWork> = Vec::new();
     let mut live: BTreeSet<String> = BTreeSet::new();
     for dev in &devices {
         for (day, meta) in &dev.days {
             let key = state::day_key(&dev.device, *day);
             live.insert(key.clone());
-            if !remote::remote_changed(state.remote.get(&key), meta) {
-                continue;
-            }
-            match remote.read_day(&dev.device, *day, meta) {
-                Ok(Some(records)) => {
-                    pull_into_cache(cache, &dev.device, *day, &records, &key)?;
-                    // 只有全部紀錄都通過時間範圍檢查才記下 ETag; 否則下次
-                    // 重新拉取並提示, 避免把被裁掉的資料當成已同步。
-                    if records.iter().all(|record| record.validate(now).is_ok()) {
-                        state.remote.insert(key, remote::state_record(meta));
-                    } else {
-                        eprintln!(
-                            ">_: '{key}' has out-of-range records; it will be re-checked next sync"
-                        );
-                    }
-                    pulled += 1;
-                }
-                Ok(None) => eprintln!(">_: listed file '{key}' is missing; retrying next sync"),
-                Err(err) => eprintln!(">_: failed to pull '{key}': {err}"),
+            if remote::remote_changed(state.remote.get(&key), meta) {
+                work.push(PullWork::Day {
+                    device: dev.device.clone(),
+                    day: *day,
+                    meta: meta.clone(),
+                    key,
+                });
             }
         }
         if let Some(meta) = &dev.meta {
             let key = state::meta_key(&dev.device);
             live.insert(key.clone());
             if remote::remote_changed(state.remote.get(&key), meta) {
-                match remote.read_device_meta(&dev.device) {
-                    Ok(Some(device_meta)) => {
-                        state.devices.insert(dev.device.clone(), device_meta.name);
-                        state.remote.insert(key, remote::state_record(meta));
-                    }
-                    Ok(None) => {}
-                    Err(err) => eprintln!(">_: failed to read '{key}': {err}"),
-                }
+                work.push(PullWork::Meta {
+                    device: dev.device.clone(),
+                    meta: meta.clone(),
+                    key,
+                });
             }
         }
     }
+
+    let mut pulled = 0;
+    let pull_progress = (!work.is_empty()).then(|| Progress::start_items("sync pull", work.len()));
+    {
+        let _finish = FinishOnDrop(pull_progress.as_ref());
+        for item in work {
+            match item {
+                PullWork::Day {
+                    device,
+                    day,
+                    meta,
+                    key,
+                } => match remote.read_day(&device, day, &meta) {
+                    Ok(Some(records)) => {
+                        pull_into_cache(cache, &device, day, &records, &key)?;
+                        // 只有全部紀錄都通過時間範圍檢查才記下 ETag; 否則下次
+                        // 重新拉取並提示, 避免把被裁掉的資料當成已同步。
+                        if records.iter().all(|record| record.validate(now).is_ok()) {
+                            state.remote.insert(key, remote::state_record(&meta));
+                        } else {
+                            sync_warn(
+                                pull_progress.as_ref(),
+                                &format!(
+                                    ">_: '{key}' has out-of-range records; it will be re-checked next sync"
+                                ),
+                            );
+                        }
+                        pulled += 1;
+                    }
+                    Ok(None) => sync_warn(
+                        pull_progress.as_ref(),
+                        &format!(">_: listed file '{key}' is missing; retrying next sync"),
+                    ),
+                    Err(err) => sync_warn(
+                        pull_progress.as_ref(),
+                        &format!(">_: failed to pull '{key}': {err}"),
+                    ),
+                },
+                PullWork::Meta { device, meta, key } => match remote.read_device_meta(&device) {
+                    Ok(Some(device_meta)) => {
+                        state.devices.insert(device, device_meta.name);
+                        state.remote.insert(key, remote::state_record(&meta));
+                    }
+                    Ok(None) => {}
+                    Err(err) => sync_warn(
+                        pull_progress.as_ref(),
+                        &format!(">_: failed to read '{key}': {err}"),
+                    ),
+                },
+            }
+            if let Some(progress) = &pull_progress {
+                progress.item_done();
+            }
+        }
+    }
+
     // 遠端已刪除的檔案不留在本機快取, 否則會復活已刪除的資料
     state.remote.retain(|key, _| live.contains(key));
     cache.prune(&live)?;
@@ -157,37 +238,58 @@ fn sync_with(
         }
     }
 
-    for (day, records) in by_day {
-        let key = state::day_key(&device, day);
-        let Some(existing) = existing_day(cache, remote, state, &devices, &device, day, &key)?
-        else {
-            // 遠端有檔案但拉不下來: 寧可跳過, 也不能用本機內容覆蓋歷史
-            eprintln!(">_: skipped '{key}' because the remote copy could not be read");
-            continue;
-        };
-        let merged = merge::union_by_key(&existing, &records);
-        if merged == existing {
-            continue;
-        }
-        remote.ensure_device_dir(&device)?;
-        let exists = state.remote.contains_key(&key)
-            || devices
-                .iter()
-                .any(|dev| dev.device == device && dev.days.contains_key(&day));
-        let precondition = remote::precondition_for(state.remote.get(&key), exists);
-        match remote.write_day(&device, day, &merged, precondition) {
-            Ok(Some(meta)) => {
-                cache.write_day(&device, day, &merged)?;
-                state.remote.insert(key, remote::state_record(&meta));
-                pushed += 1;
+    let push_total = by_day.len();
+    let push_progress = (push_total > 0).then(|| Progress::start_items("sync push", push_total));
+    {
+        let _finish = FinishOnDrop(push_progress.as_ref());
+        for (day, records) in by_day {
+            // 以標籤區塊取代 continue, 確保每一輪都推進進度
+            'day: {
+                let key = state::day_key(&device, day);
+                let Some(existing) =
+                    existing_day(cache, remote, state, &devices, &device, day, &key)?
+                else {
+                    // 遠端有檔案但拉不下來: 寧可跳過, 也不能用本機內容覆蓋歷史
+                    sync_warn(
+                        push_progress.as_ref(),
+                        &format!(">_: skipped '{key}' because the remote copy could not be read"),
+                    );
+                    break 'day;
+                };
+                let merged = merge::union_by_key(&existing, &records);
+                if merged == existing {
+                    break 'day;
+                }
+                remote.ensure_device_dir(&device)?;
+                let exists = state.remote.contains_key(&key)
+                    || devices
+                        .iter()
+                        .any(|dev| dev.device == device && dev.days.contains_key(&day));
+                let precondition = remote::precondition_for(state.remote.get(&key), exists);
+                match remote.write_day(&device, day, &merged, precondition) {
+                    Ok(Some(meta)) => {
+                        cache.write_day(&device, day, &merged)?;
+                        state.remote.insert(key, remote::state_record(&meta));
+                        pushed += 1;
+                    }
+                    Ok(None) => {
+                        failed += 1;
+                        sync_warn(
+                            push_progress.as_ref(),
+                            &format!(">_: '{key}' changed concurrently; skipped"),
+                        );
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        sync_warn(
+                            push_progress.as_ref(),
+                            &format!(">_: failed to push '{key}': {err}"),
+                        );
+                    }
+                }
             }
-            Ok(None) => {
-                failed += 1;
-                eprintln!(">_: '{key}' changed concurrently; skipped");
-            }
-            Err(err) => {
-                failed += 1;
-                eprintln!(">_: failed to push '{key}': {err}");
+            if let Some(progress) = &push_progress {
+                progress.item_done();
             }
         }
     }
