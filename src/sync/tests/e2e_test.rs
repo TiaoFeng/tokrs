@@ -29,6 +29,8 @@ struct FakeDav {
     hidden: BTreeSet<String>,
     /// 模擬 GET 暫時失敗(500)的檔案
     failing: BTreeSet<String>,
+    /// 模擬 PUT 暫時失敗(500)的檔案
+    reject_puts: BTreeSet<String>,
     counter: u64,
 }
 
@@ -135,6 +137,9 @@ impl FakeDav {
     }
 
     fn put(&mut self, path: &str, request: &HttpRequest) -> HttpResponse {
+        if self.reject_puts.contains(path) {
+            return response(500);
+        }
         if let Some(parent) = path.rsplit_once('/').map(|(parent, _)| parent)
             && !self.dirs.contains(parent)
         {
@@ -358,6 +363,35 @@ fn same_day_second_push_after_pull_merges() {
     let mut beta = device(&shared, "device-beta");
     beta.sync(Vec::new(), "beta");
     assert_eq!(merged_input_tokens(&beta), 3_000_000_000);
+}
+
+#[test]
+fn failed_device_meta_upload_is_retried() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(Vec::new(), "alpha");
+
+    // 改名上傳失敗一次: 不可把新名字記成已同步
+    shared
+        .lock()
+        .unwrap()
+        .reject_puts
+        .insert("tokrs/device-alpha/device.enc".to_string());
+    alpha.sync(Vec::new(), "renamed");
+    assert_eq!(
+        alpha.state.devices.get("device-alpha").map(String::as_str),
+        Some("alpha")
+    );
+
+    // 恢復後下一次同步必須重試並成功
+    shared.lock().unwrap().reject_puts.clear();
+    alpha.sync(Vec::new(), "renamed");
+    let meta = alpha
+        .remote
+        .read_device_meta("device-alpha")
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.name, "renamed");
 }
 
 #[test]
