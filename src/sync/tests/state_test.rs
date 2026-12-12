@@ -66,6 +66,50 @@ fn corrupt_cache_is_an_error() {
 }
 
 #[test]
+fn cache_without_digest_is_rejected() {
+    // 舊格式沒有檔尾摘要: 讀取失敗 → 呼叫端重新下載(一次性遷移)
+    let temp = TempDir::new("nodigest");
+    let cache = Cache::at(&temp.path);
+    let path = cache.day_path("dev", day());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut bytes = serde_json::to_vec(&record(100)).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+    assert!(cache.read_day("dev", day()).is_err());
+}
+
+#[test]
+fn truncated_cache_is_rejected() {
+    let temp = TempDir::new("truncated");
+    let cache = Cache::at(&temp.path);
+    cache
+        .write_day("dev", day(), &[record(100), record(200)])
+        .unwrap();
+    let path = cache.day_path("dev", day());
+    let bytes = std::fs::read(&path).unwrap();
+    let first_line = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    std::fs::write(&path, &bytes[..first_line]).unwrap();
+    assert!(cache.read_day("dev", day()).is_err());
+}
+
+#[test]
+fn tampered_cache_is_rejected() {
+    let temp = TempDir::new("tampered");
+    let cache = Cache::at(&temp.path);
+    cache.write_day("dev", day(), &[record(100)]).unwrap();
+    let path = cache.day_path("dev", day());
+    let mut bytes = std::fs::read(&path).unwrap();
+    // 仍是合法 JSON, 但內容與摘要不符
+    let position = bytes
+        .windows(3)
+        .position(|window| window == b"\"m\"")
+        .unwrap();
+    bytes[position + 1] = b'n';
+    std::fs::write(&path, bytes).unwrap();
+    assert!(cache.read_day("dev", day()).is_err());
+}
+
+#[test]
 fn state_roundtrip_and_idempotent_ids() {
     let mut state = SyncState::default();
     let id = state.ensure_device_id().unwrap();
