@@ -164,6 +164,8 @@ fn test_untimed_entry_ids_stable_and_distinct() {
         )
     };
     write_wire(&base, "session_a", "main", &[untimed(10), untimed(20)]);
+    // fork 副本(逐字节相同)跨档案仍去重
+    write_wire(&base, "session_b", "main", &[untimed(10)]);
     let ids = |entries: &mut Vec<UsageEntry>| {
         entries.sort_by_key(|e| e.input_tokens);
         entries

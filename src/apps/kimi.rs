@@ -120,20 +120,20 @@ fn parse_wire(file: &Path, progress: &Progress) -> HashMap<String, UsageEntry> {
                 .as_i64()
                 .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
         });
-        // 毫秒原值进 dedup 键(转秒会丢失重试区分度); 缺失时退回秒值
-        let time_raw = raw_time.unwrap_or(created_at);
+        // 毫秒原值进 dedup 键(转秒会丢失重试区分度); 无原始时间值时用整条
+        // 内容哈希, 不可用 now(每次扫描都不同)。本地键与跨装置 id 同源,
+        // 无时间戳的 fork 副本在纯本机视图也能去重。
         let agent_id = load::str_get(&record, &["agentId"]).unwrap_or("main");
-        let key =
-            format!("{agent_id}:{time_raw}:{model}:{input}:{output}:{cache_read}:{cache_creation}");
+        let time_part = match raw_time {
+            Some(ms) => ms.to_string(),
+            None => format!("untimed:{}", value_hash(&record)),
+        };
+        let key = format!(
+            "{agent_id}:{time_part}:{model}:{input}:{output}:{cache_read}:{cache_creation}"
+        );
         match candidates.entry(key) {
             Entry::Vacant(vacant) => {
-                // kimi 无自报成本, 待定价表估价; 跨装置去重 id 只取
-                // agent 与原始时间值(不含 model/用量: parser 改版不换键);
-                // 完全缺失时用整条原始内容哈希, 重扫稳定且 fork 副本仍去重
-                let entry_id = match raw_time {
-                    Some(ms) => format!("{agent_id}:{ms}"),
-                    None => format!("{agent_id}:untimed:{}", value_hash(&record)),
-                };
+                // kimi 无自报成本, 待定价表估价; id 不含 model/用量, parser 改版不换键
                 vacant.insert(
                     UsageEntry::new(
                         AppKind::Kimi,
@@ -146,7 +146,7 @@ fn parse_wire(file: &Path, progress: &Progress) -> HashMap<String, UsageEntry> {
                         cache_creation,
                         None,
                     )
-                    .with_entry_id(entry_id),
+                    .with_entry_id(format!("{agent_id}:{time_part}")),
                 );
             }
             // 签名一致即同一事件的 fork 副本, 面值定值记录内容相同, 保留先到者
