@@ -99,6 +99,8 @@ struct SyncArgs {
 /// `tokrs sync` 的子命令
 #[derive(Subcommand)]
 enum SyncAction {
+    /// Create ~/.config/tokrs/sync.json (interactive when values are omitted)
+    Init(InitArgs),
     /// Show sync state and cached devices
     Status,
     /// List known devices
@@ -108,6 +110,26 @@ enum SyncAction {
         /// New display name
         name: String,
     },
+}
+
+/// `tokrs sync init` 的参数
+#[derive(Args)]
+struct InitArgs {
+    /// WebDAV root URL (prompted if omitted)
+    #[arg(long)]
+    url: Option<String>,
+    /// WebDAV account (prompted if omitted)
+    #[arg(long)]
+    account: Option<String>,
+    /// Display name for this device (default: hostname)
+    #[arg(long = "device-name")]
+    device_name: Option<String>,
+    /// Allow a plain-HTTP URL for a non-local server
+    #[arg(long)]
+    insecure: bool,
+    /// Overwrite an existing sync.json without asking
+    #[arg(long)]
+    force: bool,
 }
 
 /// 解析 --threads
@@ -214,6 +236,23 @@ fn run_sync(args: &SyncArgs) -> Result<(), AppError> {
                     "remote",
                     format!("{} file(s) failed; run 'tokrs sync' again", outcome.failed),
                 ));
+            }
+            Ok(())
+        }
+        Some(SyncAction::Init(args)) => {
+            let options = sync::config::InitOptions {
+                url: args.url.clone(),
+                account: args.account.clone(),
+                device_name: args.device_name.clone(),
+                insecure: args.insecure,
+                force: args.force,
+            };
+            match sync::config::init(options)? {
+                Some(path) => println!(
+                    "created {} (0600); run 'tokrs sync' for the first sync",
+                    path.display()
+                ),
+                None => println!("aborted; existing sync.json left unchanged"),
             }
             Ok(())
         }
