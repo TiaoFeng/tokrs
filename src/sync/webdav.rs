@@ -62,6 +62,8 @@ impl UreqTransport {
     pub fn new() -> Self {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            // WebDAV 使用 MKCOL / PROPFIND 等擴充方法; ureq 預設只允許標準方法
+            .allow_non_standard_methods(true)
             .timeout_global(Some(Duration::from_secs(60)))
             .build();
         Self {

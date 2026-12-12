@@ -109,6 +109,13 @@ fn percent_encoded_hrefs_are_decoded() {
 }
 
 #[test]
+fn ureq_agent_allows_webdav_methods() {
+    // ureq 預設只允許標準 HTTP 方法; MKCOL/PROPFIND 沒開就永遠送不出去
+    let transport = UreqTransport::new();
+    assert!(transport.agent.config().allow_non_standard_methods());
+}
+
+#[test]
 fn propfind_sends_depth_and_auth() {
     let server = FakeServer::new(vec![HttpResponse {
         status: 207,
