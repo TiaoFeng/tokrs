@@ -127,6 +127,18 @@ fn init_rejects_plain_http_unless_insecure() {
     assert!(init_at(&path, insecure_url, false).unwrap().is_some());
 }
 
+#[cfg(windows)]
+#[test]
+fn echo_guard_returns_none_when_stdin_is_not_a_console() {
+    use std::io::IsTerminal;
+    // 在真實終端跑測試時跳過, 避免暫時關閉開發者終端的回顯;
+    // 一般測試環境的 stdin 不是 console, 此時必須安全回 None 而非 panic。
+    if std::io::stdin().is_terminal() {
+        return;
+    }
+    assert!(EchoGuard::disable().is_none());
+}
+
 #[test]
 fn config_debug_redacts_account() {
     let config = SyncConfig {

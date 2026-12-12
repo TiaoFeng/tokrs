@@ -236,7 +236,7 @@ fn secret_with_source(
     Ok((Zeroizing::new(value), SecretSource::Tty))
 }
 
-/// 從 TTY 讀取一行; Unix 上關閉回顯, 其他平台明確警告
+/// 從 TTY 讀取一行; 盡可能關閉回顯, 無法關閉時明確警告
 fn read_secret(prompt: &str) -> Result<String, AppError> {
     use std::io::{BufRead, Write};
     print!("{prompt}");
@@ -244,23 +244,17 @@ fn read_secret(prompt: &str) -> Result<String, AppError> {
         .flush()
         .map_err(|err| io_err("write prompt", Path::new("<stdout>"), err))?;
     let mut line = String::new();
-    #[cfg(unix)]
-    {
-        let guard = EchoGuard::disable();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .map_err(|err| io_err("read secret", Path::new("<stdin>"), err))?;
-        drop(guard);
-        println!();
-    }
-    #[cfg(not(unix))]
-    {
+    let guard = EchoGuard::disable();
+    let echo_disabled = guard.is_some();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|err| io_err("read secret", Path::new("<stdin>"), err))?;
+    // 先恢復回顯再補換行, 錯誤路徑由 guard 的 Drop 負責恢復
+    drop(guard);
+    println!();
+    if !echo_disabled {
         eprintln!("warning: cannot disable terminal echo on this platform; input will be visible");
-        std::io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .map_err(|err| io_err("read secret", Path::new("<stdin>"), err))?;
     }
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
@@ -296,6 +290,62 @@ impl Drop for EchoGuard {
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
         }
+    }
+}
+
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(windows)]
+use windows_sys::Win32::System::Console::{
+    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+};
+
+/// 關閉終端回顯的守衛; 離開作用域(含錯誤路徑)時一定恢復
+#[cfg(windows)]
+struct EchoGuard {
+    handle: HANDLE,
+    original: CONSOLE_MODE,
+}
+
+#[cfg(windows)]
+impl EchoGuard {
+    fn disable() -> Option<Self> {
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode: CONSOLE_MODE = 0;
+            // 非 console(轉向/管線)時失敗 → 退回警告路徑
+            if GetConsoleMode(handle, &mut mode) == 0 {
+                return None;
+            }
+            // ENABLE_ECHO_INPUT 只在行模式下有效; 我們用 read_line, 只清回顯、保留行輸入
+            if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+                return None;
+            }
+            Some(Self {
+                handle,
+                original: mode,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetConsoleMode(self.handle, self.original);
+        }
+    }
+}
+
+/// 其他平台沒有關閉回顯的方法; 一律回報失敗, 由呼叫端警告
+#[cfg(not(any(unix, windows)))]
+struct EchoGuard;
+
+#[cfg(not(any(unix, windows)))]
+impl EchoGuard {
+    fn disable() -> Option<Self> {
+        None
     }
 }
 
