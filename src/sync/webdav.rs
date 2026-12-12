@@ -133,14 +133,16 @@ pub struct DavEntry {
 }
 
 /// `PUT` 的前置條件
-#[derive(Debug, Clone, Copy)]
-pub enum Precondition<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Precondition {
     /// 無條件覆寫
     Any,
     /// 要求遠端不存在(首次建立)
     MustNotExist,
-    /// 要求遠端版本等於指定 ETag
-    Match(&'a str),
+    /// 要求遠端版本等於指定 ETag(必須是強驗證標籤, 含引號)
+    Match(String),
+    /// 要求遠端自指定時間後未被修改(沒有 ETag 時的退路)
+    UnmodifiedSince(String),
 }
 
 /// 一個 WebDAV 端點
@@ -249,7 +251,7 @@ impl WebDav {
         &self,
         path: &str,
         body: &[u8],
-        precondition: Precondition<'_>,
+        precondition: Precondition,
     ) -> Result<Option<RemoteMeta>, AppError> {
         let mut headers = vec![("Authorization".to_string(), self.auth.to_string())];
         match precondition {
@@ -258,7 +260,10 @@ impl WebDav {
                 headers.push(("If-None-Match".to_string(), "*".to_string()));
             }
             Precondition::Match(etag) => {
-                headers.push(("If-Match".to_string(), etag.to_string()));
+                headers.push(("If-Match".to_string(), etag));
+            }
+            Precondition::UnmodifiedSince(when) => {
+                headers.push(("If-Unmodified-Since".to_string(), when));
             }
         }
         let request = HttpRequest {
@@ -411,7 +416,9 @@ fn parse_multistatus(xml: &[u8], path: &str) -> Result<Vec<DavEntry>, AppError> 
                                 name,
                                 is_dir: current.is_dir,
                                 meta: RemoteMeta {
-                                    etag: normalize_etag(current.etag.as_deref()),
+                                    // 保留伺服器原始值: If-Match 必須送出帶引號的
+                                    // entity-tag, 正規化只發生在比較時。
+                                    etag: current.etag.clone(),
                                     last_modified: current.last_modified.clone(),
                                 },
                             });
@@ -439,11 +446,39 @@ fn local_name_end(event: &quick_xml::events::BytesEnd<'_>) -> String {
     event.local_name().as_ref().to_string()
 }
 
-/// 去掉 ETag 的引號與弱驗證前綴, 供比較使用
-fn normalize_etag(raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
+/// 比較用的 ETag 正規化: 去掉弱驗證前綴與引號
+fn normalized_etag(raw: &str) -> String {
+    let raw = raw.trim();
     let raw = raw.strip_prefix("W/").unwrap_or(raw);
-    Some(raw.trim_matches('"').to_string())
+    raw.trim_matches('"').to_string()
+}
+
+/// 兩個 ETag 是否代表同一版本(忽略引號與弱驗證前綴)
+///
+/// 伺服器在 `PROPFIND` 與 `PUT` 回應中對同一個 ETag 的表示可能不同
+/// (帶/不帶引號、`W/` 前綴), 因此比較一律經過正規化。
+pub fn etag_eq(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => normalized_etag(a) == normalized_etag(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// 可用於 `If-Match` 的強 ETag: 保留或補上引號, 弱標籤回 `None`
+///
+/// 弱驗證標籤(`W/"..."`)依 RFC 7232 不能用於 `If-Match`; 舊版 state
+/// 可能存了去引號的值, 這裡一併補回。
+pub fn strong_etag(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with("W/") {
+        return None;
+    }
+    if raw.starts_with('"') && raw.ends_with('"') {
+        Some(raw.to_string())
+    } else {
+        Some(format!("\"{}\"", raw.trim_matches('"')))
+    }
 }
 
 /// 由 href 取出相對於查詢路徑的單層名稱

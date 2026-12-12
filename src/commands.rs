@@ -204,9 +204,17 @@ fn run_sync(args: &SyncArgs) -> Result<(), AppError> {
         None => {
             let outcome = sync::run(args.insecure)?;
             println!(
-                "synced: {} device(s) seen, {} file(s) pulled, {} day(s) pushed",
-                outcome.devices, outcome.pulled, outcome.pushed
+                "synced: {} device(s) seen, {} file(s) pulled, {} day(s) pushed, {} failed",
+                outcome.devices, outcome.pulled, outcome.pushed, outcome.failed
             );
+            if outcome.failed > 0 {
+                // 部分檔案沒上傳時不能回報成功, 排程才不會誤以為已同步。
+                return Err(crate::error::webdav_err(
+                    "sync",
+                    "remote",
+                    format!("{} file(s) failed; run 'tokrs sync' again", outcome.failed),
+                ));
+            }
             Ok(())
         }
         Some(SyncAction::Status) => sync::status(),

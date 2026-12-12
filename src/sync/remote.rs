@@ -128,15 +128,18 @@ impl Remote {
     }
 
     /// 讀取並解密某日的用量紀錄
+    ///
+    /// 回傳 `None` 代表檔案不存在: 呼叫端不可把它當成「空檔案」,
+    /// 否則會把讀不到誤記為已同步。
     pub fn read_day(
         &mut self,
         device: &str,
         day: NaiveDate,
         _meta: &RemoteMeta,
-    ) -> Result<Vec<SyncRecord>, AppError> {
+    ) -> Result<Option<Vec<SyncRecord>>, AppError> {
         let path = day_path(device, day);
         let Some((blob, _)) = self.dav.get(&path)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let aad = crypto::aad(FileKind::Usage, device, Some(day));
         let plain = crypto::open(&blob, &self.passphrase, &aad, &mut self.keys)?;
@@ -161,7 +164,7 @@ impl Remote {
                 Err(err) => eprintln!(">_: skipping malformed record in '{path}': {err}"),
             }
         }
-        Ok(records)
+        Ok(Some(records))
     }
 
     /// 加密並上傳某日的用量紀錄; 前置條件失敗回 `None`
@@ -170,7 +173,7 @@ impl Remote {
         device: &str,
         day: NaiveDate,
         records: &[SyncRecord],
-        precondition: Precondition<'_>,
+        precondition: Precondition,
     ) -> Result<Option<RemoteMeta>, AppError> {
         let path = day_path(device, day);
         let mut serialized = Vec::new();
@@ -197,7 +200,7 @@ impl Remote {
         &mut self,
         device: &str,
         meta: &DeviceMeta,
-        precondition: Precondition<'_>,
+        precondition: Precondition,
     ) -> Result<Option<RemoteMeta>, AppError> {
         let path = format!("{}{DEVICE_META_FILE}", device_path(device));
         let plain = serde_json::to_vec(meta).map_err(|err| crypto_err(&path, err.to_string()))?;
@@ -226,18 +229,19 @@ pub fn day_from_name(name: &str) -> Option<NaiveDate> {
 }
 
 /// 檢查遠端檔案是否需要重新下載
+///
+/// ETag 以正規化形式比較: 同一個標籤在 `PROPFIND` 與 `PUT` 回應中可能
+/// 帶或不帶引號。
 pub fn remote_changed(known: Option<&super::state::RemoteRecord>, meta: &RemoteMeta) -> bool {
     let Some(known) = known else {
         return true;
     };
-    match (&known.etag, &meta.etag) {
+    if known.etag.is_some() && meta.etag.is_some() {
+        return !super::webdav::etag_eq(known.etag.as_deref(), meta.etag.as_deref());
+    }
+    match (&known.last_modified, &meta.last_modified) {
         (Some(a), Some(b)) => a != b,
-        (None, None) => match (&known.last_modified, &meta.last_modified) {
-            (Some(a), Some(b)) => a != b,
-            // 伺服器不提供版本資訊: 保守地重新下載(內容不變時只是白做一次)
-            _ => true,
-        },
-        // 一邊有一邊沒有: 無法比較, 保守重下
+        // 伺服器不提供版本資訊: 保守地重新下載(內容不變時只是白做一次)
         _ => true,
     }
 }
@@ -251,16 +255,21 @@ pub fn state_record(meta: &RemoteMeta) -> super::state::RemoteRecord {
 }
 
 /// 由上傳時的中介資料(可能缺 ETag)補齊版本
-pub fn precondition_for<'a>(
-    known: Option<&'a super::state::RemoteRecord>,
-    exists: bool,
-) -> Precondition<'a> {
+///
+/// 優先使用強 ETag; 只有弱標籤或沒有 ETag 時退回 `If-Unmodified-Since`;
+/// 兩者都沒有才無條件覆寫。
+pub fn precondition_for(known: Option<&super::state::RemoteRecord>, exists: bool) -> Precondition {
     if !exists {
-        Precondition::MustNotExist
-    } else {
-        match known.and_then(|record| record.etag.as_deref()) {
-            Some(etag) => Precondition::Match(etag),
-            None => Precondition::Any,
-        }
+        return Precondition::MustNotExist;
+    }
+    let Some(record) = known else {
+        return Precondition::Any;
+    };
+    if let Some(etag) = record.etag.as_deref().and_then(super::webdav::strong_etag) {
+        return Precondition::Match(etag);
+    }
+    match record.last_modified.as_deref() {
+        Some(when) => Precondition::UnmodifiedSince(when.to_string()),
+        None => Precondition::Any,
     }
 }

@@ -37,6 +37,8 @@ pub struct SyncOutcome {
     pub pulled: usize,
     /// 上傳的日檔案數
     pub pushed: usize,
+    /// 推送失敗(前置條件衝突或其他錯誤)的檔案數
+    pub failed: usize,
     /// 遠端看到的裝置數
     pub devices: usize,
 }
@@ -95,12 +97,20 @@ fn sync_with(
                 continue;
             }
             match remote.read_day(&dev.device, *day, meta) {
-                Ok(records) => {
-                    let records = sanitize(records, now, &key);
-                    cache.write_day(&dev.device, *day, &records)?;
-                    state.remote.insert(key, remote::state_record(meta));
+                Ok(Some(records)) => {
+                    pull_into_cache(cache, &dev.device, *day, &records, &key)?;
+                    // 只有全部紀錄都通過時間範圍檢查才記下 ETag; 否則下次
+                    // 重新拉取並提示, 避免把被裁掉的資料當成已同步。
+                    if records.iter().all(|record| record.validate(now).is_ok()) {
+                        state.remote.insert(key, remote::state_record(meta));
+                    } else {
+                        eprintln!(
+                            ">_: '{key}' has out-of-range records; it will be re-checked next sync"
+                        );
+                    }
                     pulled += 1;
                 }
+                Ok(None) => eprintln!(">_: listed file '{key}' is missing; retrying next sync"),
                 Err(err) => eprintln!(">_: failed to pull '{key}': {err}"),
             }
         }
@@ -134,6 +144,7 @@ fn sync_with(
         None
     };
     let mut pushed = 0;
+    let mut failed = 0;
 
     let mut by_day: BTreeMap<NaiveDate, Vec<SyncRecord>> = BTreeMap::new();
     for entry in &local {
@@ -170,8 +181,14 @@ fn sync_with(
                 state.remote.insert(key, remote::state_record(&meta));
                 pushed += 1;
             }
-            Ok(None) => eprintln!(">_: '{key}' changed concurrently; skipped"),
-            Err(err) => eprintln!(">_: failed to push '{key}': {err}"),
+            Ok(None) => {
+                failed += 1;
+                eprintln!(">_: '{key}' changed concurrently; skipped");
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!(">_: failed to push '{key}': {err}");
+            }
         }
     }
 
@@ -197,8 +214,14 @@ fn sync_with(
             Ok(Some(meta)) => {
                 state.remote.insert(meta_key, remote::state_record(&meta));
             }
-            Ok(None) => eprintln!(">_: device metadata changed concurrently; skipped"),
-            Err(err) => eprintln!(">_: failed to write device metadata: {err}"),
+            Ok(None) => {
+                failed += 1;
+                eprintln!(">_: device metadata changed concurrently; skipped");
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!(">_: failed to write device metadata: {err}");
+            }
         }
     }
     state.devices.insert(device, device_name.to_string());
@@ -206,6 +229,7 @@ fn sync_with(
     Ok(SyncOutcome {
         pulled,
         pushed,
+        failed,
         devices: devices.len(),
     })
 }
@@ -229,7 +253,9 @@ fn verify_passphrase(
             }
             attempts += 1;
             match remote.read_day(&dev.device, *day, meta) {
-                Ok(_) => return Ok(()),
+                Ok(Some(_)) => return Ok(()),
+                // 404 不算解開: 否則錯誤口令可以繞過驗證
+                Ok(None) => {}
                 Err(err) => last_error = Some(err),
             }
         }
@@ -239,15 +265,22 @@ fn verify_passphrase(
         if dev.meta.is_some() {
             attempts += 1;
             match remote.read_device_meta(&dev.device) {
-                Ok(_) => return Ok(()),
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {}
                 Err(err) => last_error = Some(err),
             }
         }
     }
-    match last_error {
-        Some(err) => Err(err),
-        None => Ok(()),
+    if attempts > 0 {
+        // 有檔案卻一個都沒解開(全部 404 或全部失敗): 不可繼續寫入
+        return Err(last_error.unwrap_or_else(|| {
+            crate::error::crypto_err(
+                "remote",
+                "could not verify the passphrase: no remote file could be read",
+            )
+        }));
     }
+    Ok(())
 }
 
 /// 取得本機某日已同步的遠端內容(必要時補拉)
@@ -278,12 +311,17 @@ fn existing_day(
         .and_then(|dev| dev.days.get(&day));
     match remote_meta {
         Some(meta) => match remote.read_day(device, day, meta) {
-            Ok(records) => {
+            Ok(Some(records)) => {
                 cache.write_day(device, day, &records)?;
                 state
                     .remote
                     .insert(key.to_string(), remote::state_record(meta));
                 Ok(Some(records))
+            }
+            // 清單說有、GET 卻 404: 不可當成空檔案, 否則會覆蓋遠端歷史
+            Ok(None) => {
+                eprintln!(">_: listed file '{key}' is missing; skipping push");
+                Ok(None)
             }
             Err(err) => {
                 eprintln!(">_: failed to pull '{key}': {err}");
@@ -294,18 +332,27 @@ fn existing_day(
     }
 }
 
-/// 過濾非法紀錄(單筆壞資料不影響整個檔案)
-fn sanitize(records: Vec<SyncRecord>, now: i64, origin: &str) -> Vec<SyncRecord> {
-    records
-        .into_iter()
-        .filter(|record| match record.validate(now) {
-            Ok(()) => true,
-            Err(reason) => {
-                eprintln!(">_: skipping invalid record in '{origin}': {reason}");
-                false
-            }
-        })
-        .collect()
+/// 把下載的紀錄併入快取(聯集, 不覆寫)
+///
+/// 日檔案只增不減, 因此與既有快取取聯集是正確語意: 伺服器回滾或某次
+/// 下載不完整時, 已看過的紀錄不會被抹掉。
+fn pull_into_cache(
+    cache: &state::Cache,
+    device: &str,
+    day: NaiveDate,
+    records: &[SyncRecord],
+    key: &str,
+) -> Result<(), AppError> {
+    let existing = match cache.read_day(device, day) {
+        Ok(Some(existing)) => existing,
+        Ok(None) => Vec::new(),
+        Err(err) => {
+            eprintln!(">_: discarding corrupted cache for '{key}': {err}");
+            Vec::new()
+        }
+    };
+    let merged = merge::union_by_key(&existing, records);
+    cache.write_day(device, day, &merged)
 }
 
 /// 時間戳所屬的 UTC 日(遠端檔案切分維度)
@@ -446,4 +493,3 @@ impl Drop for SyncLock {
 #[cfg(test)]
 #[path = "tests/e2e_test.rs"]
 mod e2e_tests;
-

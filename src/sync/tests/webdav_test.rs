@@ -90,7 +90,8 @@ fn parses_file_entries_with_etag() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "usage-2026-12-12.enc");
     assert!(!entries[0].is_dir);
-    assert_eq!(entries[0].meta.etag.as_deref(), Some("etag-1"));
+    // ETag 保留原始表示(含引號), If-Match 才能直接使用
+    assert_eq!(entries[0].meta.etag.as_deref(), Some("\"etag-1\""));
     assert_eq!(
         entries[0].meta.last_modified.as_deref(),
         Some("Sat, 12 Dec 2026 00:00:00 GMT")
@@ -156,7 +157,7 @@ fn put_maps_412_to_none() {
     let server = FakeServer::new(vec![response(412)]);
     let dav = dav(Arc::clone(&server));
     let result = dav
-        .put("tokrs/x", b"data", Precondition::Match("etag"))
+        .put("tokrs/x", b"data", Precondition::Match("etag".to_string()))
         .unwrap();
     assert!(result.is_none());
     let request = &server.requests()[0];
@@ -195,11 +196,34 @@ fn auth_failure_is_reported() {
 }
 
 #[test]
-fn etag_is_normalized() {
-    assert_eq!(normalize_etag(Some("W/\"weak\"")).as_deref(), Some("weak"));
-    assert_eq!(
-        normalize_etag(Some("\"strong\"")).as_deref(),
-        Some("strong")
-    );
-    assert_eq!(normalize_etag(None), None);
+fn etag_comparison_ignores_quotes_and_weakness() {
+    assert!(etag_eq(Some("\"abc\""), Some("abc")));
+    assert!(etag_eq(Some("W/\"abc\""), Some("\"abc\"")));
+    assert!(!etag_eq(Some("\"abc\""), Some("\"def\"")));
+    assert!(!etag_eq(Some("abc"), None));
+    assert!(etag_eq(None, None));
+}
+
+#[test]
+fn strong_etag_quotes_and_rejects_weak_tags() {
+    assert_eq!(strong_etag("\"abc\"").as_deref(), Some("\"abc\""));
+    // 舊版 state 存的無引號值要補回
+    assert_eq!(strong_etag("abc").as_deref(), Some("\"abc\""));
+    assert_eq!(strong_etag("W/\"abc\""), None);
+    assert_eq!(strong_etag("  "), None);
+}
+
+#[test]
+fn put_sends_if_unmodified_since_fallback() {
+    let server = FakeServer::new(vec![response(204)]);
+    dav(Arc::clone(&server))
+        .put(
+            "tokrs/x",
+            b"data",
+            Precondition::UnmodifiedSince("Sat, 12 Dec 2026 00:00:00 GMT".to_string()),
+        )
+        .unwrap();
+    assert!(server.requests()[0].headers.iter().any(|(name, value)| {
+        name == "If-Unmodified-Since" && value == "Sat, 12 Dec 2026 00:00:00 GMT"
+    }));
 }

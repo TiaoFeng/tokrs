@@ -143,8 +143,17 @@ fn is_local_host(lower: &str) -> bool {
         return false;
     };
     let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or(host_port);
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+    let host = if host_port.starts_with('[') {
+        // IPv6 字面量: [::1] 或 [::1]:8080
+        host_port
+            .split(']')
+            .next()
+            .map(|head| format!("{head}]"))
+            .unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or(host_port).to_string()
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 /// 讀取 WebDAV 應用密碼

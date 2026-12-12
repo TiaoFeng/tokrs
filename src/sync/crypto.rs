@@ -219,6 +219,13 @@ pub fn seal(
     out.extend_from_slice(salt);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ciphertext);
+    if out.len() > MAX_BLOB {
+        // 不要寫出自己之後讀不回來的檔案
+        return Err(crypto_err(
+            "envelope",
+            format!("encrypted file would exceed the {MAX_BLOB} byte limit"),
+        ));
+    }
     Ok(out)
 }
 
