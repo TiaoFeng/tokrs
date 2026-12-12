@@ -161,10 +161,10 @@ fn sync_with(
         for (day, meta) in &dev.days {
             let key = state::day_key(&dev.device, *day);
             live.insert(key.clone());
-            // 快取檔遺失時即使 ETag 沒變也必須重抓: 否則推送階段只有殘缺的
-            // 快取可用, 可能把遠端獨有的紀錄覆蓋掉。
-            let cache_missing = !cache.day_path(&dev.device, *day).exists();
-            if cache_missing || remote::remote_changed(state.remote.get(&key), meta) {
+            // 快取檔遺失或內容無效(含舊格式、截斷)時, 即使 ETag 沒變也必須
+            // 重抓: 否則推送階段只有殘缺的快取可用, 合併檢視也會漏計。
+            let cache_valid = matches!(cache.read_day(&dev.device, *day), Ok(Some(_)));
+            if !cache_valid || remote::remote_changed(state.remote.get(&key), meta) {
                 work.push(PullWork::Day {
                     device: dev.device.clone(),
                     day: *day,
@@ -190,8 +190,6 @@ fn sync_with(
     }
 
     let mut pulled = 0;
-    // 本輪成功拉取的日檔案: 快取已是遠端聯集, 推送階段不必再 GET 一次。
-    let mut pulled_this_run: BTreeSet<String> = BTreeSet::new();
     // 本輪拉取失敗(或清單有、內容卻拿不到)的日檔案: 快取可能落後於遠端,
     // 推送階段必須跳過, 否則會用較舊的內容覆蓋遠端歷史。
     let mut unavailable: BTreeSet<String> = BTreeSet::new();
@@ -209,7 +207,6 @@ fn sync_with(
                     key,
                 } => match remote.read_day(&device, day, &meta) {
                     Ok(Some(records)) => {
-                        pulled_this_run.insert(key.clone());
                         pull_into_cache(cache, &device, day, &records, &key)?;
                         // 只有全部紀錄都通過時間範圍檢查才記下 ETag; 否則下次
                         // 重新拉取並提示, 避免把被裁掉的資料當成已同步。
@@ -314,7 +311,27 @@ fn sync_with(
                     );
                     break 'day;
                 }
-                let Some(existing) = existing_day(
+
+                // 1) 先用快取算: 沒有新紀錄就不必碰遠端(沒有新用量時零下載)。
+                let cached = match cache.read_day(&device, day) {
+                    Ok(Some(cached)) => cached,
+                    Ok(None) => Vec::new(),
+                    Err(err) => {
+                        sync_warn(
+                            push_progress.as_ref(),
+                            &format!(">_: discarding corrupted cache for '{key}': {err}"),
+                        );
+                        let _ = std::fs::remove_file(cache.day_path(&device, day));
+                        Vec::new()
+                    }
+                };
+                let tentative = merge::union_by_key(&cached, &records);
+                if tentative == cached {
+                    break 'day;
+                }
+
+                // 2) 真的要覆寫遠端 → 基準必須是遠端(快取可能落後/被截斷/被刪)。
+                let Some(existing) = remote_baseline(
                     cache,
                     remote,
                     state,
@@ -322,7 +339,7 @@ fn sync_with(
                     &device,
                     day,
                     &key,
-                    &pulled_this_run,
+                    &cached,
                     push_progress.as_ref(),
                 )?
                 else {
@@ -474,15 +491,16 @@ fn verify_passphrase(
     Ok(())
 }
 
-/// 取得本機某日已同步的遠端內容(必要時補拉)
+/// 取得推送基準: 遠端內容與快取的聯集(必要時補拉)
 ///
-/// 快取只作聯集, 推送基準一律取遠端: 快取可能被外部截斷或上次寫入中斷,
-/// 直接以它為基準會用較舊內容覆蓋遠端歷史。
+/// 快取只作聯集, 推送基準一律取遠端: 快取可能被外部截斷、刪除或上次寫入
+/// 中斷, 直接以它為基準會用較舊內容覆蓋遠端歷史。呼叫端只在確定要改寫
+/// 遠端時才呼叫此函式, 因此沒有新用量的日子完全不連網。
 ///
 /// 回傳 `None` 代表遠端有這個檔案但讀不到: 呼叫端必須跳過, 不可視為空集合,
 /// 否則會用本機內容重寫並抹掉其他歷史。
 #[allow(clippy::too_many_arguments)]
-fn existing_day(
+fn remote_baseline(
     cache: &state::Cache,
     remote: &mut remote::Remote,
     state: &mut SyncState,
@@ -490,27 +508,9 @@ fn existing_day(
     device: &str,
     day: NaiveDate,
     key: &str,
-    pulled_this_run: &BTreeSet<String>,
+    cached: &[SyncRecord],
     progress: Option<&Progress>,
 ) -> Result<Option<Vec<SyncRecord>>, AppError> {
-    let (cached, cache_ok) = match cache.read_day(device, day) {
-        Ok(Some(records)) => (records, true),
-        Ok(None) => (Vec::new(), true),
-        Err(err) => {
-            sync_warn(
-                progress,
-                &format!(">_: discarding corrupted cache for '{key}': {err}"),
-            );
-            let path = cache.day_path(device, day);
-            let _ = std::fs::remove_file(path);
-            (Vec::new(), false)
-        }
-    };
-    // 本輪已成功拉取過 → 快取就是遠端聯集, 直接用(省一次 GET)。
-    // 快取讀取失敗時不可走捷徑, 仍要向遠端確認。
-    if cache_ok && pulled_this_run.contains(key) {
-        return Ok(Some(cached));
-    }
     let remote_meta = devices
         .iter()
         .find(|dev| dev.device == device)
@@ -519,7 +519,7 @@ fn existing_day(
         Some(meta) => match remote.read_day(device, day, meta) {
             Ok(Some(remote_records)) => {
                 // 遠端為基準, 快取只補回被回滾/截斷掉的紀錄
-                let merged = merge::union_by_key(&cached, &remote_records);
+                let merged = merge::union_by_key(cached, &remote_records);
                 cache.write_day(device, day, &merged)?;
                 state
                     .remote
@@ -540,7 +540,7 @@ fn existing_day(
             }
         },
         // 遠端確實沒有這個檔案: 快取(若有殘留)就是可用內容
-        None => Ok(Some(cached)),
+        None => Ok(Some(cached.to_vec())),
     }
 }
 

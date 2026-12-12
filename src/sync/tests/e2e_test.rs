@@ -32,6 +32,8 @@ struct FakeDav {
     /// 模擬 PUT 暫時失敗(500)的檔案
     reject_puts: BTreeSet<String>,
     counter: u64,
+    /// GET 次數(用來確認沒有新用量時不連網)
+    gets: u64,
 }
 
 impl FakeDav {
@@ -116,7 +118,8 @@ impl FakeDav {
         }
     }
 
-    fn get(&self, path: &str) -> HttpResponse {
+    fn get(&mut self, path: &str) -> HttpResponse {
+        self.gets += 1;
         if self.failing.contains(path) {
             return response(500);
         }
@@ -541,6 +544,47 @@ fn stale_cache_cannot_overwrite_remote_history() {
     let mut beta = device(&shared, "device-beta");
     beta.sync(Vec::new(), "beta");
     assert_eq!(merged_input_tokens(&beta), 6_000_000_000);
+}
+
+#[test]
+fn truncated_cache_is_repaired_by_next_sync() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(
+        vec![entry(1_000_000_000), entry_at(TS, 2_000_000_000)],
+        "alpha",
+    );
+
+    // 快取「存在但無效」(截斷且缺摘要): 沒有新用量也必須重抓,
+    // 否則 --merged 會持續漏計。
+    let day = utc_day(TS).unwrap();
+    let path = alpha.cache.day_path("device-alpha", day);
+    let bytes = std::fs::read(&path).unwrap();
+    let first_line = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    std::fs::write(&path, &bytes[..first_line]).unwrap();
+
+    alpha.sync(Vec::new(), "alpha");
+    assert_eq!(merged_input_tokens(&alpha), 3_000_000_000);
+}
+
+#[test]
+fn sync_without_new_usage_does_not_download_history() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    // 三天的歷史: 舊行為每次同步會逐日 GET, 即使完全沒有新用量。
+    let history = vec![
+        entry_at(TS, 1_000_000_000),
+        entry_at(TS - 86_400, 2_000_000_000),
+        entry_at(TS - 2 * 86_400, 3_000_000_000),
+    ];
+    alpha.sync(history.clone(), "alpha");
+
+    let before = shared.lock().unwrap().gets;
+    alpha.sync(history, "alpha");
+    let after = shared.lock().unwrap().gets;
+
+    // 只剩口令驗證的一次 GET; 歷史日檔不再逐一重下載。
+    assert_eq!(after - before, 1);
 }
 
 #[test]
