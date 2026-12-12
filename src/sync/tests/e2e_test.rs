@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::model::AppKind;
 use crate::sync::crypto;
-use crate::sync::webdav::{HttpRequest, HttpResponse, Transport, WebDav};
+use crate::sync::webdav::{HttpRequest, HttpResponse, Precondition, Transport, WebDav};
 
 const BASE: &str = "https://dav.example.com/dav/";
 const PASS: &str = "test passphrase";
@@ -27,6 +27,8 @@ struct FakeDav {
     etags: BTreeMap<String, String>,
     /// 模擬「清單看得到、GET 卻 404」的不一致伺服器
     hidden: BTreeSet<String>,
+    /// 模擬 GET 暫時失敗(500)的檔案
+    failing: BTreeSet<String>,
     counter: u64,
 }
 
@@ -113,6 +115,9 @@ impl FakeDav {
     }
 
     fn get(&self, path: &str) -> HttpResponse {
+        if self.failing.contains(path) {
+            return response(500);
+        }
         if self.hidden.contains(path) {
             return response(404);
         }
@@ -353,6 +358,40 @@ fn same_day_second_push_after_pull_merges() {
     let mut beta = device(&shared, "device-beta");
     beta.sync(Vec::new(), "beta");
     assert_eq!(merged_input_tokens(&beta), 3_000_000_000);
+}
+
+#[test]
+fn failed_pull_does_not_overwrite_remote_with_stale_cache() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    let day = utc_day(TS).unwrap();
+    let path = format!("tokrs/device-alpha/usage-{day}.enc");
+    // 模擬「上次 PUT 成功, 但 state 與快取在被保存前中斷」:
+    // 遠端已有第二筆紀錄, 本機快取仍只有第一筆。
+    alpha
+        .remote
+        .write_day(
+            "device-alpha",
+            day,
+            &[
+                merge::SyncRecord::from_entry(&entry(1_000_000_000)),
+                merge::SyncRecord::from_entry(&entry_at(TS, 2_000_000_000)),
+            ],
+            Precondition::Any,
+        )
+        .unwrap();
+    let remote_before = shared.lock().unwrap().files.get(&path).cloned().unwrap();
+
+    shared.lock().unwrap().failing.insert(path.clone());
+    alpha.sync(vec![entry_at(TS + 1, 3_000_000_000)], "alpha");
+
+    // 拉取失敗時不得用較舊的快取回寫, 否則遠端獨有的紀錄會消失
+    assert_eq!(
+        shared.lock().unwrap().files.get(&path).cloned().unwrap(),
+        remote_before
+    );
 }
 
 #[test]
