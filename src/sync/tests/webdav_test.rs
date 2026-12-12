@@ -99,6 +99,21 @@ fn parses_file_entries_with_etag() {
 }
 
 #[test]
+fn query_path_is_matched_from_the_tail() {
+    // base URL 本身含 "tokrs" 時 href 會出現兩次; 必須取最末一次,
+    // 否則裝置目錄會被誤判為巢狀路徑而整個消失。
+    let xml = r#"<d:multistatus xmlns:d="DAV:">
+      <d:response>
+        <d:href>/tokrs/dav/tokrs/abc123/</d:href>
+        <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+      </d:response>
+    </d:multistatus>"#;
+    let entries = parse_multistatus(xml.as_bytes(), "tokrs/").unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "abc123");
+}
+
+#[test]
 fn percent_encoded_hrefs_are_decoded() {
     let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response>
       <d:href>/dav/tokrs/a%20b/</d:href>
