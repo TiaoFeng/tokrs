@@ -161,7 +161,9 @@ fn collect_table(
         }
         // 仅成功入账才占用去重键: v2 行无效(未完成/损坏/全零)时,
         // 同 id 的 v1 行仍可入账, 先成功者胜, 并且不重复计算
-        if let Some(entry) = parse_message(&data, key.0.as_str(), table) {
+        if let Some(entry) = parse_message(&data, key.0.as_str(), table)
+            .map(|entry| entry.with_entry_id(format!("{}:{}", key.0, key.1)))
+        {
             seen.insert(key);
             entries.push(entry);
         }

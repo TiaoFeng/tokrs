@@ -174,22 +174,52 @@ fn is_local_host(lower: &str) -> bool {
     matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
+/// 秘密來源(決定首次建立 vault 時能否互動確認)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretSource {
+    /// 環境變數
+    Env,
+    /// TTY 互動輸入
+    Tty,
+}
+
 /// 讀取 WebDAV 應用密碼
 pub fn webdav_password() -> Result<Zeroizing<String>, AppError> {
     secret(WEBDAV_PASSWORD_ENV, "WebDAV app password: ")
 }
 
-/// 讀取同步加密口令
-pub fn passphrase() -> Result<Zeroizing<String>, AppError> {
-    secret(SYNC_PASSPHRASE_ENV, "Sync passphrase: ")
+/// 讀取同步加密口令與其來源
+pub fn passphrase_with_source() -> Result<(Zeroizing<String>, SecretSource), AppError> {
+    secret_with_source(SYNC_PASSPHRASE_ENV, "Sync passphrase: ")
+}
+
+/// 首次建立 vault 時要求再次輸入口令(僅 TTY 來源使用)
+pub fn confirm_passphrase() -> Result<Zeroizing<String>, AppError> {
+    let value = read_secret("Sync passphrase (again): ")?;
+    if value.is_empty() {
+        return Err(webdav_err(
+            "read secret",
+            format!("${SYNC_PASSPHRASE_ENV}"),
+            "empty secret",
+        ));
+    }
+    Ok(Zeroizing::new(value))
 }
 
 /// 環境變數優先; 否則在 TTY 上提示輸入
 fn secret(var: &str, prompt: &str) -> Result<Zeroizing<String>, AppError> {
+    Ok(secret_with_source(var, prompt)?.0)
+}
+
+/// 同 [`secret`], 但一併回報來源
+fn secret_with_source(
+    var: &str,
+    prompt: &str,
+) -> Result<(Zeroizing<String>, SecretSource), AppError> {
     if let Some(value) = std::env::var_os(var) {
         let value = value.to_string_lossy().to_string();
         if !value.is_empty() {
-            return Ok(Zeroizing::new(value));
+            return Ok((Zeroizing::new(value), SecretSource::Env));
         }
     }
     if !std::io::stdin().is_terminal() {
@@ -203,7 +233,7 @@ fn secret(var: &str, prompt: &str) -> Result<Zeroizing<String>, AppError> {
     if value.is_empty() {
         return Err(webdav_err("read secret", format!("${var}"), "empty secret"));
     }
-    Ok(Zeroizing::new(value))
+    Ok((Zeroizing::new(value), SecretSource::Tty))
 }
 
 /// 從 TTY 讀取一行; Unix 上關閉回顯, 其他平台明確警告

@@ -55,6 +55,7 @@ fn test_dedup_by_message_id_prefers_stop_reason() {
     assert!(m1.is_some(), "expected m1 winner with stop_reason");
     assert_eq!(m1.unwrap().total_tokens(), 10 + 1349 + 100 + 20);
     assert_eq!(m1.unwrap().session_id.as_deref(), Some("sess-1"));
+    assert_eq!(m1.unwrap().entry_id.as_deref(), Some("m1"));
     assert_eq!(m1.unwrap().created_at, 1_788_256_800);
     fs::remove_dir_all(&base).ok();
 }

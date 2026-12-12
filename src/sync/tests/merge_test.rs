@@ -29,6 +29,41 @@ fn key_depends_on_content() {
 }
 
 #[test]
+fn key_ignores_parser_fields_when_entry_id_is_present() {
+    // 同一上游 id: model 與 token 計數怎麼改都不換鍵(parser 改版不污染歷史)
+    let a = entry("model-x", 100, 10, 5).with_entry_id("msg-1");
+    let b = entry("model-y", 200, 20, 8).with_entry_id("msg-1");
+    assert_eq!(sync_key(&a), sync_key(&b));
+}
+
+#[test]
+fn different_entry_ids_do_not_collide() {
+    let a = entry("m", 100, 10, 5).with_entry_id("msg-1");
+    let b = entry("m", 100, 10, 5).with_entry_id("msg-2");
+    assert_ne!(sync_key(&a), sync_key(&b));
+}
+
+#[test]
+fn missing_entry_id_falls_back_to_content_key() {
+    let a = entry("m", 100, 10, 5);
+    let b = entry("m", 100, 10, 5);
+    let c = entry("m", 100, 11, 5);
+    assert_eq!(sync_key(&a), sync_key(&b));
+    assert_ne!(sync_key(&a), sync_key(&c));
+}
+
+#[test]
+fn same_entry_id_merges_by_max_across_parser_versions() {
+    let base = record(&entry("model-x", 100, 10, 5).with_entry_id("msg-1"));
+    let larger = record(&entry("model-y-longer", 200, 20, 8).with_entry_id("msg-1"));
+    let merged = union_by_key(&[base], &[larger]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].input, 20);
+    assert_eq!(merged[0].output, 8);
+    assert_eq!(merged[0].model, "model-y-longer");
+}
+
+#[test]
 fn key_does_not_leak_session_id() {
     let key = sync_key(&entry("m", 100, 10, 5));
     assert!(!key.contains("session-1"));

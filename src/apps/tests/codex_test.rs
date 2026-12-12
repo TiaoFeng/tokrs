@@ -236,6 +236,11 @@ fn test_last_token_usage_wins_and_duplicates_skipped() {
     assert_eq!(entries[0].model, "gpt-5-codex");
     assert_eq!(entries[0].session_id.as_deref(), Some(THREAD_ID));
     assert_eq!(entries[0].created_at, 1_788_501_487);
+    // 位置键: 线程 + 原始档内事件索引 + 事件时间戳
+    let first_id = format!("{THREAD_ID}:0:1788501487");
+    let second_id = format!("{THREAD_ID}:1:1788501540");
+    assert_eq!(entries[0].entry_id.as_deref(), Some(first_id.as_str()));
+    assert_eq!(entries[1].entry_id.as_deref(), Some(second_id.as_str()));
 }
 
 #[test]

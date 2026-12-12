@@ -196,20 +196,19 @@ fn parse_message(msg: &Value) -> Option<(String, UsageEntry)> {
         .and_then(load::timestamp_to_epoch)
         .unwrap_or_else(load::now_epoch);
     // gemini 无自报成本, 待定价表估价; 思考 token 按输出计费, 并入 output
-    Some((
-        msg_key,
-        UsageEntry::new(
-            AppKind::Gemini,
-            model,
-            None,
-            created_at,
-            input,
-            output + thoughts,
-            cached,
-            0,
-            None,
-        ),
-    ))
+    let entry = UsageEntry::new(
+        AppKind::Gemini,
+        model,
+        None,
+        created_at,
+        input,
+        output + thoughts,
+        cached,
+        0,
+        None,
+    )
+    .with_entry_id(msg_key.clone());
+    Some((msg_key, entry))
 }
 
 /// 测试便捷入口(auto 线程); 生产路径经 collect(threads)

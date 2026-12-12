@@ -178,17 +178,17 @@ pub fn run(cli: Cli) -> Result<(), AppError> {
         let (remote, names) = sync::merged_data()?;
         let merged = sync::merge::merge_with_local(local, remote, &names);
         // --app 也要过滤远端快取, 与本机路径一致
-        let merged: Vec<_> = merged
+        let mut merged: Vec<_> = merged
             .into_iter()
             .filter(|item| app_kinds.contains(&item.entry.app))
             .collect();
-        let mut merged = filter_merged(merged, cli.since, cli.until);
-        // 定价管线与纯本机路径完全一致; 条目顺序不变, 定价后按序放回
+        // 定价管线与纯本机路径完全一致: 先在全量上补模板/定价, 再按日期过滤
         let mut entries: Vec<UsageEntry> = merged.iter().map(|item| item.entry.clone()).collect();
         price_entries(&mut entries)?;
         for (item, priced) in merged.iter_mut().zip(entries) {
             item.entry = priced;
         }
+        let merged = filter_merged(merged, cli.since, cli.until);
         let entries: Vec<UsageEntry> = merged.iter().map(|item| item.entry.clone()).collect();
         let total = tokens::grand_total(&entries);
         let today = tokens::today_total(&entries);

@@ -3,9 +3,17 @@
 //! 用量紀錄是只增不減的事實集合, 因此合併語意是集合聯集: 交換律、
 //! 結合律、冪等。重複上傳或重複下載都不會多算, 也不需要任何鎖。
 //!
-//! 去重鍵 `key` 由本機 `UsageEntry` 的內容計算(FNV-1a 64): session id
-//! 只作為雜湊輸入, 鍵中不直接包含它。同一則訊息在兩台裝置上(例如同步過
-//! 的家目錄)得到相同鍵, 只計一次; 鍵本身也不洩漏任何原始識別碼。
+//! 去重鍵 `key` 的語意:
+//!
+//! - 有上游穩定 id(`UsageEntry::entry_id`)時, 鍵只依賴 app 與該 id, 完全不含
+//!   model 或 token 計數: parser 改版只會讓同一鍵的紀錄逐欄 max 合併, 不會
+//!   追加新紀錄(日檔案只增不減, 舊鍵永遠留著, 否則同一則訊息會被算兩次)。
+//! - 沒有 id 時退回內容鍵(向後相容): session id 只作為雜湊輸入, 鍵中不直接
+//!   包含它。同一則訊息在兩台裝置上(例如同步過的家目錄)得到相同鍵, 只計一次;
+//!   鍵本身也不洩漏任何原始識別碼。
+//!
+//! 兩種鍵都以 FNV-1a 64 計算, `SyncRecord` 仍只存 16 位十六進位的鍵, 上游 id
+//! 本身不外傳。
 
 use std::collections::BTreeMap;
 
@@ -113,22 +121,34 @@ fn app_from_str(raw: &str) -> Option<AppKind> {
 
 /// 穩定的去重鍵
 ///
-/// 欄位以長度前綴串接, 不會因分隔字元出現在內容中而混淆。
+/// 有上游穩定 id 時只雜湊 app 與 id(v2): parser 改版(模型名/token 數變動)
+/// 不會換鍵, 同一則訊息永遠落在同一鍵上並逐欄 max 合併。
+/// 沒有 id 時退回內容鍵(v1, 向後相容), 欄位以長度前綴串接, 不會因分隔字元
+/// 出現在內容中而混淆。
 /// 自己實作 FNV-1a: `DefaultHasher` 不保證跨版本穩定, 而鍵要跨裝置比對。
 pub fn sync_key(entry: &UsageEntry) -> String {
     let mut buf = Vec::with_capacity(128);
-    buf.extend_from_slice(b"tokrs-key-v1");
-    push_field(&mut buf, entry.app.as_str().as_bytes());
-    push_field(&mut buf, entry.model.as_bytes());
-    push_field(
-        &mut buf,
-        entry.session_id.as_deref().unwrap_or("").as_bytes(),
-    );
-    buf.extend_from_slice(&entry.created_at.to_le_bytes());
-    buf.extend_from_slice(&entry.input_tokens.to_le_bytes());
-    buf.extend_from_slice(&entry.output_tokens.to_le_bytes());
-    buf.extend_from_slice(&entry.cache_read_tokens.to_le_bytes());
-    buf.extend_from_slice(&entry.cache_creation_tokens.to_le_bytes());
+    match &entry.entry_id {
+        Some(id) => {
+            buf.extend_from_slice(b"tokrs-key-v2");
+            push_field(&mut buf, entry.app.as_str().as_bytes());
+            push_field(&mut buf, id.as_bytes());
+        }
+        None => {
+            buf.extend_from_slice(b"tokrs-key-v1");
+            push_field(&mut buf, entry.app.as_str().as_bytes());
+            push_field(&mut buf, entry.model.as_bytes());
+            push_field(
+                &mut buf,
+                entry.session_id.as_deref().unwrap_or("").as_bytes(),
+            );
+            buf.extend_from_slice(&entry.created_at.to_le_bytes());
+            buf.extend_from_slice(&entry.input_tokens.to_le_bytes());
+            buf.extend_from_slice(&entry.output_tokens.to_le_bytes());
+            buf.extend_from_slice(&entry.cache_read_tokens.to_le_bytes());
+            buf.extend_from_slice(&entry.cache_creation_tokens.to_le_bytes());
+        }
+    }
     format!("{:016x}", fnv1a(&buf))
 }
 
