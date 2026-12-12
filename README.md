@@ -22,6 +22,7 @@
 - 支持多线程：可选`--threads N` 指定每 app 并行线程数（缺省 = min(CPU 核数, 16, 文件数)；`--threads 1` 串行）
 - 表格中的 token 数字默认折叠为 K/M/B/T（保留两位小数），`--raw` 可恢复千分位显示；`--json` 始终输出原始整数
 - 支持 `--json` 格式输出
+- 可选的 WebDAV 多装置同步：远端只存密文，`--merged` 同时显示本机与多装置合计
 
 ## 安装
 
@@ -106,7 +107,7 @@ $ tokrs --json
 tokrs 只有一个入口，通过参数控制统计范围与输出：
 
 ```
-tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--price] [--threads <N>]
+tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [--raw] [--price] [--threads <N>] [--merged] [sync ...]
 ```
 
 | 参数 | 说明 |
@@ -119,6 +120,8 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `--raw` | 表格中以千分位显示 token 数字，不折叠为 K/M/B/T；Requests 列不受影响 |
 | `--price` | 用 `$VISUAL`/`$EDITOR`（按空白切分，不支持引号；缺省时 Unix 依次探测 nano/vim/vi，Windows 用记事本）打开 `pricing.json` 编辑，退出后校验；不统计，其他参数被忽略 |
 | `--threads <N>` | 每 app 并行扫描线程数；缺省 = min(CPU 核数, 16, 文件数)，0 视为缺省，1 = 串行；超过 16 提示后按 16 执行；非法值（负数/非数字）报错终止 |
+| `--merged` | 合并已同步到本机缓存的其他装置用量（先执行 `tokrs sync`），并在报表后附装置小计 |
+| `sync` | WebDAV 同步子命令：`tokrs sync`（先拉后推）、`sync init`（建立设定）、`sync status`、`sync devices`、`sync rename <name>` |
 
 示例：
 
@@ -222,6 +225,72 @@ mkdir -p ~/.config/tokrs && cp pricing.json ~/.config/tokrs/
 
 模型名查找规则：**精确匹配优先，其次最长前缀匹配**（前缀边界须为非字母数字字符）。例如键 `gpt-5` 可匹配 `gpt-5-codex`、`gpt-5.1-2026`，但不会误配 `gpt-51x`。
 
+## 多装置同步（WebDAV）
+
+tokrs 可以把各装置的用量纪录同步到一个 WebDAV 目录，`--merged` 报表会同时显示本机与其他装置的小计。服务器上只保存密文，合并在客户端完成。
+
+### 设定
+
+1. 初始化 `~/.config/tokrs/sync.json`（权限 0600）：
+
+```bash
+tokrs sync init
+# 依序提示 WebDAV URL、帐号、装置名
+# 也可直接给旗标: tokrs sync init --url https://dav.example.com/dav/ \
+#   --account you@example.com --device-name laptop
+```
+
+未设定时 `tokrs sync` 会提示先执行 `tokrs sync init`。已存在时会在 TTY 询问是否覆写；非互动环境需 `--force`。
+
+2. 用环境变量提供秘密（非互动环境必须）：
+
+```bash
+export TOKRS_WEBDAV_PASSWORD='WebDAV 应用密码'
+export TOKRS_SYNC_PASSPHRASE='同步加密口令'
+```
+
+在 TTY 上也可以交互输入；这两个密钥**永远不会写入磁盘**。
+
+### 使用
+
+```bash
+tokrs sync              # 拉取远端并推送本机变更
+tokrs sync status       # 上次同步时间、缓存装置
+tokrs sync devices      # 已知装置清单
+tokrs sync rename <名>  # 重新命名本机装置（下次同步生效）
+tokrs --merged          # 本机 + 已缓存的其他装置
+```
+
+### 升级与迁移
+
+跨装置去重键以上游稳定讯息 id 为主（没有 id 时才退回内容键）。旧版纪录的键无法识别，改键后必须清空远端与本机快取再重建：
+
+1. 删除远端 `tokrs/` 整个目录；
+2. 删除本机 `~/.local/state/tokrs/sync/state.json` 与 `~/.cache/tokrs/sync/`；
+3. 两台装置各执行一次 `tokrs sync`。
+
+未清空会让旧纪录与新纪录并存，`--merged` 一次性重复计算。
+
+### 隐私与安全
+
+- 远端档案全部是 ChaCha20-Poly1305 密文，金钥由口令经 Argon2id 派生。
+- 同步内容只有 app、模型、时间戳与 token 计数，不含提示词、路径或 session id。去重键以上游稳定讯息 id 为主（键中只含 app 与该 id 的哈希），没有 id 时才退回内容键（稳定哈希，非加密哈希）。
+- 每台装置只写自己的目录，没有共享可写档案，因此不存在同步冲突。
+- 服务器仍看得到 metadata：装置数、哪些日期有活动、档案大小。
+- 装置 id 必须唯一：不要把 `state.json` 复制到另一台机器。目前不支持更换口令（旧档案会解不开），也不提供对抗恶意服务器的完整防回滚保护。
+- 首次建立 vault 时口令会成为唯一口令、日后无法更换：TTY 输入会要求再输入一次确认；以环境变量提供时会印出警告。若打错，删除远端 `tokrs/` 后重来。
+- 日档案只增不减：即使本机日志被清理，远端历史也不会消失。
+- 解密后的远端纪录缓存在 `~/.cache/tokrs/sync/`，让 `--merged` 不必每次输口令；它与同机的原始日志一样是明文。
+- 口令错误时会在任何写入前中止，避免用错口令建立分裂的装置资料。
+
+### 合并取舍
+
+- **逐栏取 max**：同一键的纪录合并时保留各栏最大值。parser 修正「调低」数值时，远端旧值仍会被保留（可能高估），需要按上面的迁移步骤重建才会套用新值；换来的是改 parser 不再双算。
+- **日归属**：纪录留在写入时的 UTC 日档案；同键但时间戳被修正时不会搬移（`ts` 取先到者）。
+- **Codex 位置键**：Codex 没有逐事件 id，使用「执行绪 + 档内事件索引 + 时间戳」位置键。fork 前缀过滤改变导致索引位移时，该档案会一次性重复（可见，而非静默错合并）。
+- **Kimi**：同一 agent 同一毫秒的两笔呼叫会合并为一（实务上不可能发生）。
+- **无 id 的纪录**：仍使用内容键，碰撞机率极低但非零。
+
 ## 支持的数据源
 
 | App | 数据位置 | 说明 |
@@ -275,6 +344,14 @@ src/
 │   ├── load.rs       # JSON/JSONL 解码、时间戳归一（epoch 秒）
 │   ├── cli_print.rs  # 终端表格与 JSON 输出
 │   └── progress.rs   # 绘制扫描读取进度条
+├── sync/
+│   ├── mod.rs        # 同步编排：拉取 → 合并 → 推送
+│   ├── config.rs     # sync.json、XDG 路径、秘密来源（环境变量 / TTY）
+│   ├── crypto.rs     # 加密信封（Argon2id + ChaCha20-Poly1305）
+│   ├── webdav.rs     # 最小 WebDAV 客户端（PROPFIND/GET/PUT/MKCOL）
+│   ├── remote.rs     # 远端布局与读写
+│   ├── state.rs      # 装置 id、ETag 索引、解密缓存
+│   └── merge.rs      # 跨装置去重与合并
 └── tests/            # 单元测试
 ```
 

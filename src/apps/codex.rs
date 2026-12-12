@@ -563,7 +563,8 @@ fn emit_entries(
     let Replay::Prefix(prefix) = replay_prefix(meta, &parsed.events, timelines) else {
         return;
     };
-    for event in &parsed.events[prefix..] {
+    let thread_id = meta.thread_id.as_deref().unwrap_or("unknown");
+    for (offset, event) in parsed.events[prefix..].iter().enumerate() {
         let Some([input, cached, write, output]) = event.delta else {
             continue; // 重复快照判零
         };
@@ -572,18 +573,30 @@ fn emit_entries(
         }
         // codex 的 input_tokens 含 cache read 与 cache write, 归一为 fresh input
         let input = fresh_input(input, cached, write);
+        // 位置键: codex 没有逐事件 id, 用线程 + 原始档内索引 + 事件时间戳。
+        // 索引以回放前缀为基准(prefix + offset), fork 前缀过滤改变时同一事件会
+        // 换键 -> 产生可见的重复而非静默错合并; 无时间戳事件用固定标记,
+        // 不可用 now 兜底(否则每次扫描都换键, 又回到双算)。
+        let index = prefix + offset;
+        let entry_id = match event.ts {
+            Some(ts) => format!("{thread_id}:{index}:{ts}"),
+            None => format!("{thread_id}:{index}:untimed"),
+        };
         // codex 无自报成本, 待定价表估价
-        entries.push(UsageEntry::new(
-            AppKind::Codex,
-            event.model.clone(),
-            meta.thread_id.clone(),
-            event.created_at,
-            input,
-            output,
-            cached,
-            write,
-            None,
-        ));
+        entries.push(
+            UsageEntry::new(
+                AppKind::Codex,
+                event.model.clone(),
+                meta.thread_id.clone(),
+                event.created_at,
+                input,
+                output,
+                cached,
+                write,
+                None,
+            )
+            .with_entry_id(entry_id),
+        );
     }
 }
 

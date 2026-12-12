@@ -179,7 +179,7 @@ fn parse_entry(
         None => format!("hash:{kind}:{}", value_hash(entry)),
     };
     Some((
-        key,
+        key.clone(),
         UsageEntry::new(
             AppKind::Pi,
             model,
@@ -190,7 +190,8 @@ fn parse_entry(
             cache_read,
             cache_write,
             self_cost,
-        ),
+        )
+        .with_entry_id(key),
     ))
 }
 

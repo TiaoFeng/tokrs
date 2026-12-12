@@ -5,6 +5,7 @@ mod commands;
 mod error;
 mod io;
 mod model;
+mod sync;
 mod tokens;
 
 use clap::Parser;

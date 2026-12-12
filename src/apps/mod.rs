@@ -12,8 +12,6 @@ pub mod prince;
 use crate::error::AppError;
 use crate::model::{AppKind, UsageEntry};
 use serde_json::Value;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 /// 上游 input 含缓存时归一为 fresh input
 ///
@@ -52,17 +50,22 @@ pub fn normalize_model(raw: &str) -> String {
     }
 }
 
-/// JSON 值内容哈希(去重键兜底, gemini/pi 共享, 原各解析器本地实现合并于此)
+/// JSON 值内容哈希(去重键兜底, gemini/pi/dsh/kimi 共享, 原各解析器本地实现合并于此)
 ///
 /// 哈希完整 JSON 值: 任何内容差异(响应文本/额外字段)都各自计数, 不折叠进固定
 /// 键互相覆盖(漏计); 字节级相同的条目(如 fork 逐字节副本)仍去重.
-/// serde_json 默认用 BTreeMap 存对象, 遍历与哈希顺序确定;
-/// DefaultHasher::new() 固定 key(0,0), 单次运行内去重即足够
-/// (本工具全量重扫无状态, 跨进程稳定性非必需), 故用 std 哈希不加 sha2 依赖
+/// 该值也会进入跨装置同步去重键, 因此必须跨进程/跨版本稳定:
+/// serde_json 对 Value 的序列化是确定性的(默认 BTreeMap 键序), 再对字节做
+/// FNV-1a。不用 `DefaultHasher`: std 明示其算法不保证跨 release 稳定,
+/// 与 sync/merge.rs 自己实作 FNV 的理由相同。
 pub fn value_hash(value: &Value) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
+    let text = serde_json::to_string(value).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// 汇总各 app 用量条目
@@ -90,7 +93,7 @@ pub fn collect(apps: &[AppKind], threads: Option<usize>) -> Result<Vec<UsageEntr
 
 #[cfg(test)]
 mod tests {
-    use super::{fresh_input, normalize_model, strip_provider};
+    use super::{fresh_input, normalize_model, strip_provider, value_hash};
 
     #[test]
     fn test_fresh_input() {
@@ -106,6 +109,20 @@ mod tests {
         assert_eq!(strip_provider("a/b/kimi-k3"), "kimi-k3"); // 多级取最后一段
         assert_eq!(strip_provider("kimi-k3"), "kimi-k3"); // 无斜杠原样
         assert_eq!(strip_provider("moonshot-cn/"), "moonshot-cn/"); // 斜杠后为空, 原样交给调用方兜底
+    }
+
+    #[test]
+    fn test_value_hash_stable_and_content_sensitive() {
+        use serde_json::json;
+        // 对象键序不影响(Value 内部为 BTreeMap)
+        assert_eq!(
+            value_hash(&json!({"a": 1, "b": 2})),
+            value_hash(&json!({"b": 2, "a": 1}))
+        );
+        // 任何内容差异都不同
+        assert_ne!(value_hash(&json!({"a": 1})), value_hash(&json!({"a": 2})));
+        // 钉住 FNV-1a 结果: 防止退回不保证跨版本稳定的 DefaultHasher
+        assert_eq!(value_hash(&json!({"a": 1})), 0x9c3e_82dd_6fca_e8b1);
     }
 
     #[test]

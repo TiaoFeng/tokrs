@@ -82,6 +82,8 @@ fn test_face_value_ingest_and_field_mapping() {
     assert_eq!(e.cache_read_tokens, 19200);
     assert_eq!(e.cache_creation_tokens, 0);
     assert_eq!(e.created_at, 1_787_984_194);
+    // 跨装置去重 id: agent + 毫秒原值(不含 model/用量)
+    assert_eq!(e.entry_id.as_deref(), Some("main:1787984194054"));
     assert!(e.self_cost_usd.is_none());
     fs::remove_dir_all(&base).ok();
 }
@@ -150,6 +152,59 @@ fn test_fork_copy_dedup_and_retry_kept() {
     assert_eq!(entries[2].total_tokens(), 30 + 40 + 200 + 6);
     // time=1600 小于毫秒阈值, 按秒处理
     assert_eq!(entries[2].created_at, 1600);
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn test_untimed_entry_ids_stable_and_distinct() {
+    let base = temp_dir();
+    let untimed = |input: u64| {
+        format!(
+            r#"{{"type":"usage.record","agentId":"main","model":"m","usage":{{"inputOther":{input},"output":1,"inputCacheRead":0,"inputCacheCreation":0}}}}"#
+        )
+    };
+    write_wire(&base, "session_a", "main", &[untimed(10), untimed(20)]);
+    // fork 副本(逐字节相同)跨档案仍去重
+    write_wire(&base, "session_b", "main", &[untimed(10)]);
+    let ids = |entries: &mut Vec<UsageEntry>| {
+        entries.sort_by_key(|e| e.input_tokens);
+        entries
+            .iter()
+            .filter_map(|e| e.entry_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let first = ids(&mut collect_from(&base).unwrap());
+    // 重扫同一档案: id 必须幂等(不可含 now), 否则每次 sync 都多一笔
+    let second = ids(&mut collect_from(&base).unwrap());
+    assert_eq!(first.len(), 2);
+    assert_ne!(first[0], first[1]);
+    assert_eq!(first, second);
+    fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn test_numeric_string_time_keeps_millisecond_identity() {
+    let base = temp_dir();
+    let line = |time: &str| {
+        format!(
+            r#"{{"type":"usage.record","agentId":"main","model":"m","time":"{time}","usage":{{"inputOther":10,"output":1,"inputCacheRead":0,"inputCacheCreation":0}}}}"#
+        )
+    };
+    // 同一秒、同 agent、同用量的两笔(不同毫秒): 数字字符串时间也要能区分
+    write_wire(
+        &base,
+        "session_a",
+        "main",
+        &[line("1787984194054"), line("1787984194500")],
+    );
+    let entries = collect_from(&base).unwrap();
+    assert_eq!(entries.len(), 2);
+    let ids: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter_map(|e| e.entry_id.as_deref())
+        .collect();
+    assert!(ids.contains("main:1787984194054"));
+    assert!(ids.contains("main:1787984194500"));
     fs::remove_dir_all(&base).ok();
 }
 

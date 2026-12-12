@@ -69,6 +69,8 @@ pub struct UsageEntry {
     pub output_tokens: u64,         // 输出词元
     pub cache_read_tokens: u64,     // 缓存命中
     pub cache_creation_tokens: u64, // 缓存创建
+    /// 上游稳定訊息 id(仅用于跨装置去重键, 不外传、不参与统计)
+    pub entry_id: Option<String>,
     /// 上游自报成本(USD), 仅当来源可信且 >0 时填充
     pub self_cost_usd: Option<f64>,
     /// 最终成本(USD): 自报优先(可以被价目表中force覆盖), 否则由定价表估价, 均无则 None(计入 unpriced)
@@ -99,7 +101,14 @@ impl UsageEntry {
             cache_creation_tokens,
             self_cost_usd,
             cost_usd: None,
+            entry_id: None,
         }
+    }
+
+    /// 附加上游稳定訊息 id(跨装置去重键的输入)
+    pub fn with_entry_id(mut self, id: impl Into<String>) -> Self {
+        self.entry_id = Some(id.into());
+        self
     }
 
     #[cfg(test)]
