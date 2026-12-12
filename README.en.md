@@ -120,7 +120,7 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `--raw` | Show token numbers in the table with thousands separators instead of K/M/B/T folding; the Requests column is unaffected |
 | `--price` | Open `pricing.json` in `$VISUAL`/`$EDITOR` (split on whitespace, quotes unsupported; falls back to nano/vim/vi on Unix and Notepad on Windows) and validate it on exit; no statistics are computed and other options are ignored |
 | `--threads <N>` | Parallel scan threads per app; default = min(CPU cores, 16, file count), 0 = default, 1 = serial; values above 16 are clamped to 16 with a warning; invalid values are rejected with an error |
-| `--merged` | Include usage cached from other devices (run `tokrs sync` first) and append a per-device summary to the report |
+| `--merged` | Include usage cached from other devices (run `tokrs sync` first) and append a per-device summary to the report (the last row is the all-device total) |
 | `sync` | WebDAV sync subcommand: `tokrs sync` (pull then push), `sync init` (create the config), `sync status`, `sync devices`, `sync rename <name>` |
 
 Example:
@@ -227,7 +227,7 @@ Model Name Lookup Rules: **Exact matches take precedence, followed by the longes
 
 ## Multi-device Sync (WebDAV)
 
-tokrs can sync per-device usage records to a WebDAV directory. `--merged` reports show local and other-device subtotals together. The server only stores ciphertext; merging happens on the client.
+tokrs can sync per-device usage records to a WebDAV directory. `--merged` reports show local and other-device subtotals together, with the all-device total as the last row of the per-device summary. The server only stores ciphertext; merging happens on the client.
 
 ### Setup
 

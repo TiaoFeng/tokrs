@@ -97,27 +97,58 @@ fn print_json_impl(
     println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
 }
 
-/// 输出各裝置小计(仅 `--merged` 时调用)
-pub fn print_device_summary(devices: &[(String, TokenTotals)], style: NumberStyle) {
+/// 输出各裝置小计与合计(仅 `--merged` 时调用)
+pub fn print_device_summary(
+    devices: &[(String, TokenTotals)],
+    total: &TokenTotals,
+    style: NumberStyle,
+) {
     if devices.is_empty() {
         return;
     }
     let mut table = Table::new();
     table.load_style(ASCII_HORIZONTAL_ONLY);
     table.set_header(["Device", "Requests", "Total", "Cost"]);
-    for (device, totals) in devices {
-        let total = match style {
-            NumberStyle::Folded => fold_tokens(totals.total_tokens()),
-            NumberStyle::Raw => thousands(totals.total_tokens()),
-        };
-        table.add_row(vec![
-            device.clone(),
-            thousands(totals.requests),
-            total,
-            cost_text(totals),
-        ]);
+    for row in device_summary_rows(devices, total, style) {
+        table.add_row(row);
     }
     println!("{table}");
+}
+
+/// 裝置小计表的资料行; 最后一行为合计并加粗
+///
+/// 合计直接取自调用端传入的 total(与主表同源), 而非自行加总各裝置,
+/// 避免浮点成本因加总顺序不同而在末位产生差异。
+fn device_summary_rows(
+    devices: &[(String, TokenTotals)],
+    total: &TokenTotals,
+    style: NumberStyle,
+) -> Vec<Vec<Cell>> {
+    let mut rows: Vec<Vec<Cell>> = devices
+        .iter()
+        .map(|(device, totals)| {
+            device_cells(device, totals, style)
+                .into_iter()
+                .map(Cell::new)
+                .collect()
+        })
+        .collect();
+    rows.push(bold_cells(device_cells("Total", total, style)));
+    rows
+}
+
+/// 裝置小计表的四栏内容: 名稱、Requests、Total、Cost
+fn device_cells(name: &str, totals: &TokenTotals, style: NumberStyle) -> Vec<String> {
+    let total = match style {
+        NumberStyle::Folded => fold_tokens(totals.total_tokens()),
+        NumberStyle::Raw => thousands(totals.total_tokens()),
+    };
+    vec![
+        name.to_string(),
+        thousands(totals.requests),
+        total,
+        cost_text(totals),
+    ]
 }
 
 /// 输出每个json块的格式
@@ -182,7 +213,12 @@ fn row_cells(key: &str, totals: &TokenTotals, style: NumberStyle) -> Vec<String>
 ///
 /// 用于Today行加粗显示
 fn bold_row(key: &str, totals: &TokenTotals, style: NumberStyle) -> Vec<Cell> {
-    row_cells(key, totals, style)
+    bold_cells(row_cells(key, totals, style))
+}
+
+/// 将整行储存格加粗(主表与裝置表共用)
+fn bold_cells(cells: Vec<String>) -> Vec<Cell> {
+    cells
         .into_iter()
         .map(|c| Cell::new(c).add_attribute(Attribute::Bold))
         .collect()

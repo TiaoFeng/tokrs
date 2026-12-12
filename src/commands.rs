@@ -199,7 +199,7 @@ pub fn run(cli: Cli) -> Result<(), AppError> {
         } else {
             let style = number_style(cli.raw);
             cli_print::print_report(&rows, &total, &today, style);
-            cli_print::print_device_summary(&devices, style);
+            cli_print::print_device_summary(&devices, &total, style);
         }
         return Ok(());
     }
