@@ -114,6 +114,32 @@ fn query_path_is_matched_from_the_tail() {
 }
 
 #[test]
+fn relative_name_handles_repeated_path_segments() {
+    // base URL 結尾與查詢集合同名: 自我條目不可變成幻影子項
+    assert_eq!(relative_name("https://host/tokrs/tokrs/", "tokrs/"), None);
+    assert_eq!(
+        relative_name("https://host/tokrs/tokrs/DEV/", "tokrs/").as_deref(),
+        Some("DEV")
+    );
+    // 一般 base
+    assert_eq!(relative_name("https://host/dav/tokrs/", "tokrs/"), None);
+    assert_eq!(
+        relative_name("https://host/dav/tokrs/DEV/", "tokrs/").as_deref(),
+        Some("DEV")
+    );
+    // 非直接子項
+    assert_eq!(
+        relative_name("https://host/dav/tokrs/DEV/a/b", "tokrs/DEV/"),
+        None
+    );
+    // 相對 href
+    assert_eq!(
+        relative_name("usage-2026-12-12.enc", "tokrs/DEV/").as_deref(),
+        Some("usage-2026-12-12.enc")
+    );
+}
+
+#[test]
 fn percent_encoded_hrefs_are_decoded() {
     let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response>
       <d:href>/dav/tokrs/a%20b/</d:href>
