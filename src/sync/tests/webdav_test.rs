@@ -212,12 +212,31 @@ fn etag_comparison_ignores_quotes_and_weakness() {
 }
 
 #[test]
-fn strong_etag_quotes_and_rejects_weak_tags() {
+fn strong_etag_is_verbatim_and_rejects_weak_tags() {
+    // 不透明標籤: 伺服器給什麼就回什麼, 不自行補引號
     assert_eq!(strong_etag("\"abc\"").as_deref(), Some("\"abc\""));
-    // 舊版 state 存的無引號值要補回
-    assert_eq!(strong_etag("abc").as_deref(), Some("\"abc\""));
+    assert_eq!(strong_etag("abc").as_deref(), Some("abc"));
     assert_eq!(strong_etag("W/\"abc\""), None);
     assert_eq!(strong_etag("  "), None);
+}
+
+#[test]
+fn if_match_header_uses_the_raw_validator() {
+    // 模擬回傳不帶引號 ETag 的伺服器(如堅果雲)
+    let server = FakeServer::new(vec![response(204)]);
+    dav(Arc::clone(&server))
+        .put(
+            "tokrs/x",
+            b"data",
+            Precondition::Match("XDUI9qe1_pPxI81XK4LeYQ".to_string()),
+        )
+        .unwrap();
+    assert!(
+        server.requests()[0]
+            .headers
+            .iter()
+            .any(|(name, value)| { name == "If-Match" && value == "XDUI9qe1_pPxI81XK4LeYQ" })
+    );
 }
 
 #[test]

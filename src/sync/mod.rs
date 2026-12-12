@@ -261,11 +261,13 @@ fn sync_with(
                     break 'day;
                 }
                 remote.ensure_device_dir(&device)?;
-                let exists = state.remote.contains_key(&key)
-                    || devices
-                        .iter()
-                        .any(|dev| dev.device == device && dev.days.contains_key(&day));
-                let precondition = remote::precondition_for(state.remote.get(&key), exists);
+                let fresh = devices
+                    .iter()
+                    .find(|dev| dev.device == device)
+                    .and_then(|dev| dev.days.get(&day));
+                let exists = fresh.is_some() || state.remote.contains_key(&key);
+                let precondition = remote::precondition_for(fresh, state.remote.get(&key), exists);
+                let hint = remote::precondition_hint(&precondition);
                 match remote.write_day(&device, day, &merged, precondition) {
                     Ok(Some(meta)) => {
                         cache.write_day(&device, day, &merged)?;
@@ -276,7 +278,7 @@ fn sync_with(
                         failed += 1;
                         sync_warn(
                             push_progress.as_ref(),
-                            &format!(">_: '{key}' changed concurrently; skipped"),
+                            &format!(">_: '{key}' changed concurrently; skipped{hint}"),
                         );
                     }
                     Err(err) => {
@@ -307,18 +309,20 @@ fn sync_with(
             name: device_name.to_string(),
             created_at,
         };
-        let exists = state.remote.contains_key(&meta_key)
-            || devices
-                .iter()
-                .any(|dev| dev.device == device && dev.meta.is_some());
-        let precondition = remote::precondition_for(state.remote.get(&meta_key), exists);
+        let fresh = devices
+            .iter()
+            .find(|dev| dev.device == device)
+            .and_then(|dev| dev.meta.as_ref());
+        let exists = fresh.is_some() || state.remote.contains_key(&meta_key);
+        let precondition = remote::precondition_for(fresh, state.remote.get(&meta_key), exists);
+        let hint = remote::precondition_hint(&precondition);
         match remote.write_device_meta(&device, &meta, precondition) {
             Ok(Some(meta)) => {
                 state.remote.insert(meta_key, remote::state_record(&meta));
             }
             Ok(None) => {
                 failed += 1;
-                eprintln!(">_: device metadata changed concurrently; skipped");
+                eprintln!(">_: device metadata changed concurrently; skipped{hint}");
             }
             Err(err) => {
                 failed += 1;

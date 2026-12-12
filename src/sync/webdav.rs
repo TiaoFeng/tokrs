@@ -467,20 +467,18 @@ pub fn etag_eq(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
-/// 可用於 `If-Match` 的強 ETag: 保留或補上引號, 弱標籤回 `None`
+/// 可用於 `If-Match` 的強 ETag: 原樣回傳, 弱標籤回 `None`
 ///
-/// 弱驗證標籤(`W/"..."`)依 RFC 7232 不能用於 `If-Match`; 舊版 state
-/// 可能存了去引號的值, 這裡一併補回。
+/// ETag 是不透明的驗證標籤: 伺服器給什麼就送回什麼, 不可自行補引號或改寫。
+/// 有些伺服器(如堅果雲)回傳不帶引號的非標準值, 改寫後反而對不上。
+/// 弱驗證標籤(`W/...`)依 RFC 7232 不能用於 `If-Match`, 由呼叫端改走
+/// `If-Unmodified-Since`。
 pub fn strong_etag(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.starts_with("W/") {
         return None;
     }
-    if raw.starts_with('"') && raw.ends_with('"') {
-        Some(raw.to_string())
-    } else {
-        Some(format!("\"{}\"", raw.trim_matches('"')))
-    }
+    Some(raw.to_string())
 }
 
 /// 由 href 取出相對於查詢路徑的單層名稱
