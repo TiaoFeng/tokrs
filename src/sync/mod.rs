@@ -91,8 +91,15 @@ pub fn run(insecure: bool) -> Result<SyncOutcome, AppError> {
 
     let mut state = SyncState::load()?;
     let cache = state::Cache::open()?;
+    let previous_id = state.device_id.clone();
+    let previous_salt = state.kdf_salt.clone();
     state.ensure_device_id()?;
     let salt = state.ensure_salt()?;
+    // 裝置 id 與鹽值必須在任何遠端寫入前落盤: 同步中途失敗時, 這次上傳的
+    // 檔案才不會變成下次執行(新 id)無法再更新的孤兒目錄。
+    if state.device_id != previous_id || state.kdf_salt != previous_salt {
+        state.save()?;
+    }
     let dav = webdav::WebDav::new(&url, &config.account, &password);
     let mut remote = remote::Remote::new(dav, passphrase, salt);
     let local = apps::collect(&AppKind::ALL, None)?;
@@ -316,7 +323,11 @@ fn sync_with(
     }
 
     // 本機裝置中介資料(顯示名有變或首次同步時上傳)
-    if remote_own_name.as_deref() != Some(device_name) {
+    //
+    // 顯示名只在遠端確認一致或寫入成功後才記錄: 上傳失敗時保留舊名,
+    // 下次同步才會重試改名, 而不是誤以為已同步。
+    let mut name_synced = remote_own_name.as_deref() == Some(device_name);
+    if !name_synced {
         remote.ensure_device_dir(&device)?;
         let meta_key = state::meta_key(&device);
         let created_at = match remote.read_device_meta(&device) {
@@ -338,6 +349,7 @@ fn sync_with(
         match remote.write_device_meta(&device, &meta, precondition) {
             Ok(Some(meta)) => {
                 state.remote.insert(meta_key, remote::state_record(&meta));
+                name_synced = true;
             }
             Ok(None) => {
                 failed += 1;
@@ -349,7 +361,9 @@ fn sync_with(
             }
         }
     }
-    state.devices.insert(device, device_name.to_string());
+    if name_synced {
+        state.devices.insert(device, device_name.to_string());
+    }
 
     Ok(SyncOutcome {
         pulled,
