@@ -366,6 +366,21 @@ fn parse_multistatus(xml: &[u8], path: &str) -> Result<Vec<DavEntry>, AppError> 
         LastModified,
     }
 
+    impl Entry {
+        /// 把文字片段追加到目前解析中的欄位
+        fn append(&mut self, field: Option<Field>, content: &str) {
+            match field {
+                Some(Field::Href) => self.href.push_str(content),
+                Some(Field::Etag) => self.etag.get_or_insert_with(String::new).push_str(content),
+                Some(Field::LastModified) => self
+                    .last_modified
+                    .get_or_insert_with(String::new)
+                    .push_str(content),
+                None => {}
+            }
+        }
+    }
+
     let mut entries = Vec::new();
     let mut current = Entry::default();
     let mut field: Option<Field> = None;
@@ -395,17 +410,25 @@ fn parse_multistatus(xml: &[u8], path: &str) -> Result<Vec<DavEntry>, AppError> 
                 let raw = event.xml10_content();
                 let content = quick_xml::escape::unescape(&raw)
                     .map_err(|err| webdav_err("parse", path, err.to_string()))?;
-                match field {
-                    Some(Field::Href) => current.href.push_str(&content),
-                    Some(Field::Etag) => current
-                        .etag
-                        .get_or_insert_with(String::new)
-                        .push_str(&content),
-                    Some(Field::LastModified) => current
-                        .last_modified
-                        .get_or_insert_with(String::new)
-                        .push_str(&content),
-                    None => {}
+                current.append(field, &content);
+            }
+            // `&entity;` / `&#N;` / `&#xH;` 是獨立事件: 五個預定義實體自行對應,
+            // 其餘交給 quick-xml 解析字元參考。維持「不自行補引號」原則:
+            // `&quot;abc&quot;` → `"abc"`, 原本就是 `abc` 的仍是 `abc`。
+            Ok(Event::GeneralRef(event)) => {
+                let resolved = match event.as_ref() {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "apos" => Some('\''),
+                    "quot" => Some('"'),
+                    _ => event
+                        .resolve_char_ref()
+                        .map_err(|err| webdav_err("parse", path, err.to_string()))?,
+                };
+                if let Some(ch) = resolved {
+                    let mut buf = [0u8; 4];
+                    current.append(field, ch.encode_utf8(&mut buf));
                 }
             }
             Ok(Event::End(event)) => {
