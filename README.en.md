@@ -263,9 +263,12 @@ tokrs --merged          # local + cached usage from other devices
 
 ### Privacy and security
 
-- Every remote file is ChaCha20-Poly1305 ciphertext; the key is derived from the passphrase with Argon2id, so the server cannot read anything.
-- Only app, model, timestamp and token counters are synced. No prompts, paths or session ids (the dedup key is an irreversible digest).
+- Every remote file is ChaCha20-Poly1305 ciphertext; the key is derived from the passphrase with Argon2id.
+- Only app, model, timestamp and token counters are synced. No prompts, paths or session ids (the dedup key is a stable hash, not a cryptographic one).
 - Each device writes only its own directory, so there is no shared mutable file and no sync conflict.
+- The server still sees metadata: device count, which dates have activity, file sizes.
+- Device ids must be unique: do not copy `state.json` to another machine. Changing the passphrase is not supported (old files become unreadable), and there is no complete rollback protection against a malicious server.
+- Codex entries carry no session id, so content-key dedup still has a very small collision chance.
 - Day files are append-only: cleaning up local logs never erases remote history.
 - Decrypted remote records are cached under `~/.cache/tokrs/sync/` so `--merged` does not need the passphrase every time; like the original local logs, that cache is plaintext.
 - A wrong passphrase aborts before any write, so it cannot create a split device namespace.
