@@ -25,6 +25,8 @@ struct FakeDav {
     dirs: BTreeSet<String>,
     files: BTreeMap<String, Vec<u8>>,
     etags: BTreeMap<String, String>,
+    /// 模擬「清單看得到、GET 卻 404」的不一致伺服器
+    hidden: BTreeSet<String>,
     counter: u64,
 }
 
@@ -111,6 +113,9 @@ impl FakeDav {
     }
 
     fn get(&self, path: &str) -> HttpResponse {
+        if self.hidden.contains(path) {
+            return response(404);
+        }
         match self.files.get(path) {
             Some(body) => HttpResponse {
                 status: 200,
@@ -247,11 +252,15 @@ impl Device {
 }
 
 fn entry(input: u64) -> UsageEntry {
+    entry_at(TS, input)
+}
+
+fn entry_at(ts: i64, input: u64) -> UsageEntry {
     UsageEntry::new(
         AppKind::Claude,
         "claude-sonnet-4-5".to_string(),
         Some("session-1".to_string()),
-        TS,
+        ts,
         input,
         10,
         0,
@@ -326,6 +335,115 @@ fn repeated_sync_is_idempotent() {
     assert_eq!(first.pushed, 1);
     assert_eq!(second.pushed, 0);
     assert_eq!(merged_input_tokens(&alpha), 1_000_000_000);
+}
+
+#[test]
+fn same_day_second_push_after_pull_merges() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+    // 第二次同步會先拉取自己的日檔(ETag 表示不同), 再推送新紀錄:
+    // 這裡曾因 If-Match 送出無引號的 ETag 而永久 412。
+    alpha.sync(vec![entry(2_000_000_000)], "alpha");
+
+    assert_eq!(merged_input_tokens(&alpha), 3_000_000_000);
+
+    let mut beta = device(&shared, "device-beta");
+    beta.sync(Vec::new(), "beta");
+    assert_eq!(merged_input_tokens(&beta), 3_000_000_000);
+}
+
+#[test]
+fn listed_file_missing_on_get_is_not_marked_synced() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    // 清單仍列出用量檔, 但 GET 回 404(device.enc 仍可讀, 口令驗證會通過)
+    {
+        let mut dav = shared.lock().unwrap();
+        for path in dav
+            .files
+            .keys()
+            .filter(|path| path.contains("usage-"))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            dav.hidden.insert(path);
+        }
+    }
+
+    let mut beta = device(&shared, "device-beta");
+    beta.sync(Vec::new(), "beta");
+
+    assert!(beta.state.remote.keys().all(|key| !key.contains("usage-")));
+    assert!(beta.cache.read_all().unwrap().is_empty());
+}
+
+#[test]
+fn missing_listed_file_does_not_bypass_passphrase_check() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    alpha.sync(vec![entry(1_000_000_000)], "alpha");
+
+    // 只藏用量檔: 舊行為會在 404 時直接判定口令正確。
+    {
+        let mut dav = shared.lock().unwrap();
+        for path in dav
+            .files
+            .keys()
+            .filter(|path| path.contains("usage-"))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            dav.hidden.insert(path);
+        }
+    }
+
+    let temp = TempDir::new("verify");
+    let dav = WebDav::with_transport(
+        Arc::new(FakeTransport {
+            dav: Arc::clone(&shared),
+        }),
+        BASE,
+        "user",
+        "password",
+    );
+    let salt = crypto::random_salt().unwrap();
+    let mut intruder = remote::Remote::new(dav, Zeroizing::new("wrong".to_string()), salt);
+    let devices = intruder.list().unwrap();
+    assert!(verify_passphrase(&mut intruder, &devices).is_err());
+    drop(temp);
+}
+
+#[test]
+fn future_records_are_kept_in_cache() {
+    let shared = Arc::new(Mutex::new(FakeDav::default()));
+    let mut alpha = device(&shared, "device-alpha");
+    let future_ts = NOW + 5 * 86_400;
+    // alpha 的時鐘快了十天, 推送一筆對 beta 而言「未來」的紀錄
+    sync_with(
+        &mut alpha.remote,
+        &mut alpha.state,
+        &alpha.cache,
+        vec![entry_at(future_ts, 1_000_000_000)],
+        "alpha",
+        NOW + 10 * 86_400,
+    )
+    .unwrap();
+
+    let mut beta = device(&shared, "device-beta");
+    beta.sync(Vec::new(), "beta");
+
+    // 紀錄不可因時間戳越界而被丟棄; ETag 也不可被標記為已同步
+    let cached = beta.cache.read_all().unwrap();
+    assert!(
+        cached
+            .iter()
+            .any(|(_, record)| record.input == 1_000_000_000)
+    );
+    assert!(beta.state.remote.keys().all(|key| !key.contains("usage-")));
 }
 
 #[test]
