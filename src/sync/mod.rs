@@ -156,6 +156,9 @@ fn sync_with(
     }
 
     let mut pulled = 0;
+    // 本輪拉取失敗(或清單有、內容卻拿不到)的日檔案: 快取可能落後於遠端,
+    // 推送階段必須跳過, 否則會用較舊的內容覆蓋遠端歷史。
+    let mut unavailable: BTreeSet<String> = BTreeSet::new();
     let pull_progress = (!work.is_empty()).then(|| Progress::start_items("sync pull", work.len()));
     {
         let _finish = FinishOnDrop(pull_progress.as_ref());
@@ -183,14 +186,20 @@ fn sync_with(
                         }
                         pulled += 1;
                     }
-                    Ok(None) => sync_warn(
-                        pull_progress.as_ref(),
-                        &format!(">_: listed file '{key}' is missing; retrying next sync"),
-                    ),
-                    Err(err) => sync_warn(
-                        pull_progress.as_ref(),
-                        &format!(">_: failed to pull '{key}': {err}"),
-                    ),
+                    Ok(None) => {
+                        unavailable.insert(key.clone());
+                        sync_warn(
+                            pull_progress.as_ref(),
+                            &format!(">_: listed file '{key}' is missing; retrying next sync"),
+                        );
+                    }
+                    Err(err) => {
+                        unavailable.insert(key.clone());
+                        sync_warn(
+                            pull_progress.as_ref(),
+                            &format!(">_: failed to pull '{key}': {err}"),
+                        );
+                    }
                 },
                 PullWork::Meta { device, meta, key } => match remote.read_device_meta(&device) {
                     Ok(Some(device_meta)) => {
@@ -246,6 +255,16 @@ fn sync_with(
             // 以標籤區塊取代 continue, 確保每一輪都推進進度
             'day: {
                 let key = state::day_key(&device, day);
+                if unavailable.contains(&key) {
+                    // 本輪拉取失敗: 快取可能落後於遠端, 寧可下次再推也不可覆蓋
+                    sync_warn(
+                        push_progress.as_ref(),
+                        &format!(
+                            ">_: skipped '{key}' because this sync could not refresh it from the remote"
+                        ),
+                    );
+                    break 'day;
+                }
                 let Some(existing) =
                     existing_day(cache, remote, state, &devices, &device, day, &key)?
                 else {
