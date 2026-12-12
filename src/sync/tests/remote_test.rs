@@ -17,6 +17,17 @@ fn record(etag: Option<&str>, last_modified: Option<&str>) -> RemoteRecord {
 }
 
 #[test]
+fn device_directory_names_are_restricted() {
+    assert!(valid_device_name("abcDEF0123456789-_"));
+    assert!(!valid_device_name(""));
+    assert!(!valid_device_name(".."));
+    assert!(!valid_device_name("a/b"));
+    assert!(!valid_device_name("a?b"));
+    assert!(!valid_device_name("a b"));
+    assert!(!valid_device_name(&"a".repeat(65)));
+}
+
+#[test]
 fn fresh_listing_wins_over_state() {
     let fresh = meta(Some("fresh-token"), None);
     let known = record(Some("old-token"), None);
