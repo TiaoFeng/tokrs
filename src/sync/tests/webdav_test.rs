@@ -99,6 +99,33 @@ fn parses_file_entries_with_etag() {
 }
 
 #[test]
+fn xml_entity_references_are_resolved_without_adding_quotes() {
+    // 預定義實體、十進位與十六進位字元參考都要還原; 原本沒有引號的仍是
+    // 沒有引號(不自行補), If-Match 才能原樣回送伺服器給的驗證標籤。
+    for (raw, expected) in [
+        ("&quot;abc&quot;", "\"abc\""),
+        ("&#34;abc&#34;", "\"abc\""),
+        ("&#x22;abc&#x22;", "\"abc\""),
+        ("abc", "abc"),
+    ] {
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/tokrs/abc123/usage-2026-12-12.enc</d:href>
+                <d:propstat><d:prop><d:getetag>{raw}</d:getetag></d:prop></d:propstat>
+              </d:response>
+            </d:multistatus>"#
+        );
+        let entries = parse_multistatus(xml.as_bytes(), "tokrs/abc123/").unwrap();
+        assert_eq!(
+            entries[0].meta.etag.as_deref(),
+            Some(expected),
+            "raw entity: {raw}"
+        );
+    }
+}
+
+#[test]
 fn query_path_is_matched_from_the_tail() {
     // base URL 本身含 "tokrs" 時 href 會出現兩次; 必須取最末一次,
     // 否則裝置目錄會被誤判為巢狀路徑而整個消失。
