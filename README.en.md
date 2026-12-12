@@ -121,7 +121,7 @@ tokrs [--app <APPS>] [--by <GROUP>] [--since <DATE>] [--until <DATE>] [--json] [
 | `--price` | Open `pricing.json` in `$VISUAL`/`$EDITOR` (split on whitespace, quotes unsupported; falls back to nano/vim/vi on Unix and Notepad on Windows) and validate it on exit; no statistics are computed and other options are ignored |
 | `--threads <N>` | Parallel scan threads per app; default = min(CPU cores, 16, file count), 0 = default, 1 = serial; values above 16 are clamped to 16 with a warning; invalid values are rejected with an error |
 | `--merged` | Include usage cached from other devices (run `tokrs sync` first) and append a per-device summary to the report |
-| `sync` | WebDAV sync subcommand: `tokrs sync` (pull then push), `sync status`, `sync devices`, `sync rename <name>` |
+| `sync` | WebDAV sync subcommand: `tokrs sync` (pull then push), `sync init` (create the config), `sync status`, `sync devices`, `sync rename <name>` |
 
 Example:
 
@@ -231,16 +231,16 @@ tokrs can sync per-device usage records to a WebDAV directory. `--merged` report
 
 ### Setup
 
-1. Create `~/.config/tokrs/sync.json` (mode 0600):
+1. Initialize `~/.config/tokrs/sync.json` (mode 0600):
 
-```json
-{
-  "version": 1,
-  "url": "https://dav.example.com/dav/",
-  "account": "you@example.com",
-  "device_name": "laptop"
-}
+```bash
+tokrs sync init
+# prompts for WebDAV URL, account and device name
+# or pass flags: tokrs sync init --url https://dav.example.com/dav/ \
+#   --account you@example.com --device-name laptop
 ```
+
+Without a config, `tokrs sync` tells you to run `tokrs sync init` first. If the file already exists, a TTY is asked before overwriting; non-interactive runs need `--force`.
 
 2. Provide the secrets through environment variables (required in non-interactive environments):
 
